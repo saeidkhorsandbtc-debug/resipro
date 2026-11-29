@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: resipro-medical-pwa
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: PG_SSL
+        value: "true"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_MASTER_CODE
+        sync: false
+      - key: ADMIN_PHONES
+        sync: false
+      - key: ADMIN_DEFAULT_PASSWORD
+        sync: false
+      - key: PAYMENT_MODE
+        value: sandbox
+      - key: BASE_URL
+        sync: false
+      - key: ZIBAL_MERCHANT
+        sync: false
+      - key: ZARINPAL_MERCHANT
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
