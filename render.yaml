@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: resipro-medical-pwa
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_MASTER_CODE
+        value: RESIPRO-ADMIN-54
+      - key: PAYMENT_MODE
+        value: sandbox
