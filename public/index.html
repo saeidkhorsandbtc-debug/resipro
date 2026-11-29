@@ -2,7 +2,7 @@
 <html lang="fa" dir="rtl" data-theme="amoled">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover" />
   <meta name="theme-color" content="#05070b" id="metaThemeColor" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -10,6 +10,7 @@
   <title>رزیدنت‌پرو ۵۴ | دستیار هوشمند آزمون دستیاری پزشکی</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet" />
@@ -17,17 +18,14 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- پس‌زمینه نورانی محیطی (حالت AMOLED) -->
   <div class="ambient-bg" aria-hidden="true">
     <span class="orb orb-1"></span>
     <span class="orb orb-2"></span>
     <span class="orb orb-3"></span>
   </div>
 
-  <!-- کانواس کنفتی برای انیمیشن جشن موفقیت و خرید VIP -->
   <canvas id="confettiCanvas" aria-hidden="true"></canvas>
 
-  <!-- صفحه اسپلش انیمیشنی شبیه اپ اندرویدی -->
   <div id="splashScreen" class="splash-screen">
     <div class="splash-logo-wrap">
       <div class="splash-ring"></div>
@@ -38,13 +36,11 @@
       </div>
     </div>
     <h1 class="splash-title">رزیدنت‌پرو <span>۵۴</span></h1>
-    <p class="splash-sub">نسل جدید نرم‌افزار هوشمند دستیاری پزشکی</p>
+    <p class="splash-sub">نسخه ۲.۰ • بانک سوالات ۵۰۰۰+ و موتور هوشمند FSRS</p>
     <div class="splash-loader"><span></span></div>
   </div>
 
-  <!-- پوسته اصلی نرم‌افزار اندرویدی -->
   <div id="appShell" class="app-shell">
-    <!-- نوار بالای نرم‌افزار (Android Top App Bar) -->
     <header id="topBar" class="top-bar">
       <div class="top-bar-right">
         <button id="topBackBtn" class="icon-btn ripple-host hidden" aria-label="بازگشت">
@@ -79,34 +75,17 @@
       </div>
     </header>
 
-    <!-- بدنه اصلی اسکرول‌شونده بین صفحات -->
     <main id="appBody" class="app-body">
-      <!-- ویو ۱: داشبورد کاشی‌وار (خانه) -->
       <section id="view-home" class="app-view active"></section>
-
-      <!-- ویو ۲: درسنامه‌های بالینی -->
       <section id="view-lessons" class="app-view"></section>
-
-      <!-- ویو ۳: مطالعه درسنامه تمام‌صفحه -->
       <section id="view-lesson-reader" class="app-view"></section>
-
-      <!-- ویو ۴: مرکز آزمون و بانک تست -->
       <section id="view-quiz-hub" class="app-view"></section>
-
-      <!-- ویو ۵: صفحه اجرای تست / آزمون شبیه‌ساز -->
       <section id="view-quiz-runner" class="app-view"></section>
-
-      <!-- ویو ۶: آمار، نقشه حرارتی و مرور هوشمند FSRS -->
       <section id="view-analytics" class="app-view"></section>
-
-      <!-- ویو ۷: پروفایل، اشتراک VIP و فعال‌سازی کد ادمین -->
       <section id="view-profile" class="app-view"></section>
-
-      <!-- ویو ۸: پنل فرماندهی مدیریت (فقط برای کاربران با نقش Admin باز می‌شود) -->
       <section id="view-admin" class="app-view"></section>
     </main>
 
-    <!-- نوار ناوبری پایین اندرویدی (Material 3 Bottom Navigation) -->
     <nav id="bottomNav" class="bottom-nav" aria-label="منوی اصلی">
       <button class="nav-item active ripple-host" data-tab="home">
         <span class="nav-pill"><span class="material-symbols-rounded">dashboard</span></span>
@@ -131,7 +110,6 @@
     </nav>
   </div>
 
-  <!-- Android Bottom Sheet (شیت کشویی پایین صفحه برای ورود، خرید، AI Tutor و ادمین) -->
   <div id="sheetOverlay" class="sheet-overlay hidden" aria-hidden="true">
     <div id="bottomSheet" class="bottom-sheet" role="dialog" aria-modal="true">
       <div class="sheet-handle-bar"><span></span></div>
@@ -145,7 +123,6 @@
     </div>
   </div>
 
-  <!-- اسنک‌بار / Toast اندرویدی -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
   <script src="/app.js"></script>
