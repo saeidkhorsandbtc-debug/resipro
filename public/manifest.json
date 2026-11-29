@@ -1,0 +1,24 @@
+{
+  "name": "رزیدنت‌پرو ۵۴ | نرم‌افزار هوشمند آزمون دستیاری پزشکی",
+  "short_name": "رزیدنت‌پرو ۵۴",
+  "description": "درسنامه‌های بالینی، بانک تست دوره ۵۴، مرور هوشمند FSRS و شبیه‌ساز کشوری دستیاری پزشکی",
+  "lang": "fa",
+  "dir": "rtl",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#05070b",
+  "theme_color": "#0b1120",
+  "categories": [
+    "education",
+    "medical"
+  ],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl" data-theme="amoled">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#05070b" id="metaThemeColor" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>رزیدنت‌پرو ۵۴ | دستیار هوشمند آزمون دستیاری پزشکی</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,500,1,0" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- پس‌زمینه نورانی محیطی (حالت AMOLED) -->
+  <div class="ambient-bg" aria-hidden="true">
+    <span class="orb orb-1"></span>
+    <span class="orb orb-2"></span>
+    <span class="orb orb-3"></span>
+  </div>
+
+  <!-- کانواس کنفتی برای انیمیشن جشن موفقیت و خرید VIP -->
+  <canvas id="confettiCanvas" aria-hidden="true"></canvas>
+
+  <!-- صفحه اسپلش انیمیشنی شبیه اپ اندرویدی -->
+  <div id="splashScreen" class="splash-screen">
+    <div class="splash-logo-wrap">
+      <div class="splash-ring"></div>
+      <div class="splash-icon">
+        <svg viewBox="0 0 120 60" class="ecg-svg">
+          <path class="ecg-path" d="M4,34 L28,34 L38,14 L50,52 L64,8 L76,34 L116,34" />
+        </svg>
+      </div>
+    </div>
+    <h1 class="splash-title">رزیدنت‌پرو <span>۵۴</span></h1>
+    <p class="splash-sub">نسل جدید نرم‌افزار هوشمند دستیاری پزشکی</p>
+    <div class="splash-loader"><span></span></div>
+  </div>
+
+  <!-- پوسته اصلی نرم‌افزار اندرویدی -->
+  <div id="appShell" class="app-shell">
+    <!-- نوار بالای نرم‌افزار (Android Top App Bar) -->
+    <header id="topBar" class="top-bar">
+      <div class="top-bar-right">
+        <button id="topBackBtn" class="icon-btn ripple-host hidden" aria-label="بازگشت">
+          <span class="material-symbols-rounded">arrow_forward</span>
+        </button>
+        <div id="brandBlock" class="brand-block">
+          <div class="brand-avatar" id="headerAvatar">
+            <span class="material-symbols-rounded">ecg_heart</span>
+          </div>
+          <div class="brand-texts">
+            <div class="brand-name-row">
+              <span id="headerTitle" class="brand-title">رزیدنت‌پرو ۵۴</span>
+              <span id="headerVipChip" class="mini-chip vip hidden">VIP</span>
+              <span id="headerAdminChip" class="mini-chip admin hidden">ADMIN</span>
+            </div>
+            <span id="headerSubtitle" class="brand-sub">آمادگی آزمون دوره ۵۴ (۱۴۰۶)</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="top-bar-left">
+        <button id="installPwaBtn" class="pill-btn install-btn ripple-host hidden" title="نصب نرم‌افزار">
+          <span class="material-symbols-rounded">download</span>
+          <span>نصب اپ</span>
+        </button>
+        <button id="quickAdminBtn" class="icon-btn admin-glow ripple-host hidden" title="پنل فرماندهی ادمین">
+          <span class="material-symbols-rounded">admin_panel_settings</span>
+        </button>
+        <button id="themeToggleBtn" class="icon-btn ripple-host" title="تغییر تم (AMOLED / روشن)">
+          <span class="material-symbols-rounded" id="themeIcon">light_mode</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- بدنه اصلی اسکرول‌شونده بین صفحات -->
+    <main id="appBody" class="app-body">
+      <!-- ویو ۱: داشبورد کاشی‌وار (خانه) -->
+      <section id="view-home" class="app-view active"></section>
+
+      <!-- ویو ۲: درسنامه‌های بالینی -->
+      <section id="view-lessons" class="app-view"></section>
+
+      <!-- ویو ۳: مطالعه درسنامه تمام‌صفحه -->
+      <section id="view-lesson-reader" class="app-view"></section>
+
+      <!-- ویو ۴: مرکز آزمون و بانک تست -->
+      <section id="view-quiz-hub" class="app-view"></section>
+
+      <!-- ویو ۵: صفحه اجرای تست / آزمون شبیه‌ساز -->
+      <section id="view-quiz-runner" class="app-view"></section>
+
+      <!-- ویو ۶: آمار، نقشه حرارتی و مرور هوشمند FSRS -->
+      <section id="view-analytics" class="app-view"></section>
+
+      <!-- ویو ۷: پروفایل، اشتراک VIP و فعال‌سازی کد ادمین -->
+      <section id="view-profile" class="app-view"></section>
+
+      <!-- ویو ۸: پنل فرماندهی مدیریت (فقط برای کاربران با نقش Admin باز می‌شود) -->
+      <section id="view-admin" class="app-view"></section>
+    </main>
+
+    <!-- نوار ناوبری پایین اندرویدی (Material 3 Bottom Navigation) -->
+    <nav id="bottomNav" class="bottom-nav" aria-label="منوی اصلی">
+      <button class="nav-item active ripple-host" data-tab="home">
+        <span class="nav-pill"><span class="material-symbols-rounded">dashboard</span></span>
+        <span class="nav-label">خانه</span>
+      </button>
+      <button class="nav-item ripple-host" data-tab="lessons">
+        <span class="nav-pill"><span class="material-symbols-rounded">menu_book</span></span>
+        <span class="nav-label">درسنامه</span>
+      </button>
+      <button class="nav-item ripple-host" data-tab="quiz-hub">
+        <span class="nav-pill"><span class="material-symbols-rounded">quiz</span></span>
+        <span class="nav-label">تست و آزمون</span>
+      </button>
+      <button class="nav-item ripple-host" data-tab="analytics">
+        <span class="nav-pill"><span class="material-symbols-rounded">insights</span></span>
+        <span class="nav-label">مرور و آمار</span>
+      </button>
+      <button class="nav-item ripple-host" data-tab="profile">
+        <span class="nav-pill"><span class="material-symbols-rounded">person</span></span>
+        <span class="nav-label">حساب من</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Android Bottom Sheet (شیت کشویی پایین صفحه برای ورود، خرید، AI Tutor و ادمین) -->
+  <div id="sheetOverlay" class="sheet-overlay hidden" aria-hidden="true">
+    <div id="bottomSheet" class="bottom-sheet" role="dialog" aria-modal="true">
+      <div class="sheet-handle-bar"><span></span></div>
+      <div class="sheet-header">
+        <h3 id="sheetTitle">عنوان</h3>
+        <button id="sheetCloseBtn" class="icon-btn small ripple-host" aria-label="بستن">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <div id="sheetContent" class="sheet-content"></div>
+    </div>
+  </div>
+
+  <!-- اسنک‌بار / Toast اندرویدی -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
