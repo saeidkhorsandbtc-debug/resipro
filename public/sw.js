@@ -1,18 +1,26 @@
-const CACHE_NAME = 'resipro-v2-cache';
+const CACHE_NAME = 'resipro-v10-cache';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
-  '/styles.css',
-  '/app.js',
+  '/styles.css?v=4.5',
+  '/icons.js?v=4.5',
+  '/question-importer.js?v=4.5',
+  '/app.js?v=4.5',
+  '/features.js?v=4.5',
   '/manifest.json',
   '/icon.svg',
   '/icon-192.png',
-  '/icon-512.png'
+  '/icon-512.png',
+  '/assets/visuals/lineart-hero.jpg',
+  '/assets/visuals/lineart-mindmap.jpg',
+  '/assets/visuals/lineart-capsule.jpg',
+  '/assets/visuals/lineart-stages.jpg',
+  '/assets/visuals/lineart-assistant.jpg'
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS))
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => {})
   );
   self.skipWaiting();
 });
@@ -21,50 +29,60 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+    ).then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  const url = new URL(req.url);
-
   if (req.method !== 'GET') return;
 
-  // هرگز پاسخ‌های API (احراز هویت، VIP، آمار، سوالات) را در Service Worker کش نمی‌کنیم تا نشت داده رخ ندهد
-  if (url.pathname.startsWith('/api/')) {
-    return;
-  }
+  const url = new URL(req.url);
 
-  // برای ناوبری SPA: Network-first با فال‌بک آفلاین به index.html
-  if (req.mode === 'navigate') {
+  // API requests: Network-first with clean offline fallback
+  if (url.pathname.startsWith('/api/')) {
     event.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res && res.status === 200) {
-            caches.open(CACHE_NAME).then((c) => c.put('/index.html', res.clone()));
-          }
-          return res;
+      fetch(req).catch(() =>
+        new Response(JSON.stringify({ error: 'اتصال اینترنت برقرار نیست.' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' }
         })
-        .catch(() => caches.match('/index.html'))
+      )
     );
     return;
   }
 
-  // فقط فایل‌های استاتیک دامنه خودمان و فونت‌های گوگل با Stale-While-Revalidate کش شوند
-  const isSameOrigin = url.origin === self.location.origin;
-  const isGoogleFont = url.origin === 'https://fonts.googleapis.com' || url.origin === 'https://fonts.gstatic.com';
-  if (!isSameOrigin && !isGoogleFont) return;
+  // Same-origin HTML/JS/CSS/JSON app shell: Network-First so new versions ALWAYS appear immediately
+  if (
+    url.origin === self.location.origin &&
+    (req.mode === 'navigate' ||
+      url.pathname === '/' ||
+      /\.(html|js|css|json)$/i.test(url.pathname))
+  ) {
+    event.respondWith(
+      fetch(req, { cache: 'no-store' })
+        .then((res) => {
+          if (res && res.status === 200) {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() => caches.match(req).then((cached) => cached || caches.match('/index.html')))
+    );
+    return;
+  }
 
+  // Fonts, icons, illustrations: Stale-While-Revalidate
   event.respondWith(
     caches.match(req).then((cached) => {
       const fetchPromise = fetch(req)
-        .then((networkRes) => {
-          if (networkRes && networkRes.status === 200) {
-            caches.open(CACHE_NAME).then((c) => c.put(req, networkRes.clone()));
+        .then((res) => {
+          if (res && res.status === 200 && (url.origin === self.location.origin || url.hostname.includes('fonts.'))) {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
           }
-          return networkRes;
+          return res;
         })
         .catch(() => cached);
       return cached || fetchPromise;

@@ -12,6 +12,31 @@ const crypto = require('crypto');
 const { query, withTransaction } = require('./db/pool');
 const { initDatabase, getTehranDateString } = require('./db/schema');
 const { computeStemHash } = require('./data/seed');
+const {
+  MINDMAPS,
+  CAPSULES,
+  RESIDENCY_STAGE_BLUEPRINTS,
+  PREINTERN_STAGE_BLUEPRINTS
+} = require('./data/features-seed');
+const {
+  buildStudyAssistantReport,
+  summarizeDailyReport,
+  normalizeExplanationHighlights,
+  toggleExplanationHighlight
+} = require('./lib/analytics-engine');
+const { analyzeQuestionsBatch } = require('./public/question-importer');
+const {
+  ALLOWED_AUTO_MODELS,
+  validateSafeHttpsUrl,
+  sanitizeAiConfig,
+  getAiRuntimeStatus,
+  generateTextWithAi,
+  generateAlignedQuestions,
+  testAiConnection,
+  sanitizeConceptId,
+  normalizeStudyCapsulePayload,
+  generateStudyCapsule
+} = require('./lib/ai-question-engine');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -137,6 +162,21 @@ function computeNextFsrs(prev, isCorrect, rating) {
   };
 }
 
+async function recordDailyActivity(exec, { userId, subjectId, tests = 0, correct = 0, wrong = 0, blank = 0, studySeconds = 0 }) {
+  if (!userId || !subjectId) return;
+  const today = getTehranDateString();
+  await exec(`
+    INSERT INTO user_daily_activity (user_id, activity_date, subject_id, tests_count, correct_count, wrong_count, blank_count, study_seconds)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    ON CONFLICT (user_id, activity_date, subject_id) DO UPDATE SET
+      tests_count = user_daily_activity.tests_count + EXCLUDED.tests_count,
+      correct_count = user_daily_activity.correct_count + EXCLUDED.correct_count,
+      wrong_count = user_daily_activity.wrong_count + EXCLUDED.wrong_count,
+      blank_count = user_daily_activity.blank_count + EXCLUDED.blank_count,
+      study_seconds = user_daily_activity.study_seconds + EXCLUDED.study_seconds
+  `, [userId, today, subjectId, tests, correct, wrong, blank, studySeconds]);
+}
+
 function formatQuestionForClient(row, { includeSolution = false, isVipUser = false } = {}) {
   const locked = Boolean(row.is_vip && !isVipUser);
   const base = {
@@ -153,7 +193,10 @@ function formatQuestionForClient(row, { includeSolution = false, isVipUser = fal
     options: Array.isArray(row.options) ? row.options : [],
     imageUrl: row.image_url || null,
     isBookmarked: Boolean(row.is_bookmarked),
-    isDoubtful: Boolean(row.is_doubtful)
+    isDoubtful: Boolean(row.is_doubtful),
+    isBlank: Boolean(row.is_blank),
+    personalNote: row.personal_note || '',
+    explanationHighlights: normalizeExplanationHighlights(row.explanation_highlights)
   };
   if (includeSolution) {
     base.correctIndex = Number(row.correct_index);
@@ -169,14 +212,18 @@ async function getUserStats(userId) {
   if (!userId) return null;
   const { rows } = await query(`
     SELECT
-      COUNT(*) FILTER (WHERE answered_at IS NOT NULL)::int AS total_answered,
-      COUNT(*) FILTER (WHERE is_correct = TRUE)::int AS correct_count,
-      COUNT(*) FILTER (WHERE is_correct = FALSE)::int AS wrong_count,
-      COUNT(*) FILTER (WHERE is_doubtful = TRUE)::int AS doubtful_count,
-      COUNT(*) FILTER (WHERE is_bookmarked = TRUE)::int AS bookmarked_count,
-      COUNT(*) FILTER (WHERE (next_review_at IS NOT NULL AND next_review_at <= NOW()) OR (answered_at IS NOT NULL AND fsrs_box <= 1))::int AS due_review_count
-    FROM user_question_progress
-    WHERE user_id = $1
+      COUNT(*) FILTER (WHERE p.answered_at IS NOT NULL)::int AS total_answered,
+      COUNT(*) FILTER (WHERE p.is_correct = TRUE)::int AS correct_count,
+      COUNT(*) FILTER (WHERE p.is_correct = FALSE)::int AS wrong_count,
+      COUNT(*) FILTER (WHERE p.is_blank = TRUE)::int AS blank_count,
+      COUNT(*) FILTER (WHERE p.is_doubtful = TRUE)::int AS doubtful_count,
+      COUNT(*) FILTER (WHERE p.is_bookmarked = TRUE)::int AS bookmarked_count,
+      COUNT(*) FILTER (WHERE p.answered_at IS NOT NULL AND q.difficulty = 'hard')::int AS hard_answered_count,
+      COUNT(*) FILTER (WHERE COALESCE(LENGTH(TRIM(p.personal_note)), 0) > 0)::int AS notes_count,
+      COUNT(*) FILTER (WHERE (p.next_review_at IS NOT NULL AND p.next_review_at <= NOW()) OR (p.answered_at IS NOT NULL AND p.fsrs_box <= 1))::int AS due_review_count
+    FROM user_question_progress p
+    JOIN questions q ON q.id = p.question_id
+    WHERE p.user_id = $1 AND q.status = 'published'
   `, [userId]);
 
   const r = rows[0] || {};
@@ -191,8 +238,11 @@ async function getUserStats(userId) {
     totalAnswered: total,
     correctCount: correct,
     wrongCount: wrong,
+    blankCount: r.blank_count || 0,
     doubtfulCount: r.doubtful_count || 0,
     bookmarkedCount: r.bookmarked_count || 0,
+    hardAnsweredCount: r.hard_answered_count || 0,
+    notesCount: r.notes_count || 0,
     dueReviewCount: r.due_review_count || 0,
     accuracy,
     estimatedScore600
@@ -210,8 +260,14 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.static(path.join(__dirname, 'public'), {
   maxAge: '1h',
   setHeaders: (res, filePath) => {
-    if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
-      res.setHeader('Cache-Control', 'no-cache');
+    if (
+      filePath.endsWith('sw.js') ||
+      filePath.endsWith('.html') ||
+      filePath.endsWith('.js') ||
+      filePath.endsWith('.css') ||
+      filePath.endsWith('manifest.json')
+    ) {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     }
   }
 }));
@@ -724,12 +780,14 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
     const userId = req.user?.id || '__guest__';
     const vip = isUserVip(req.user);
 
+    const pCols = `p.is_bookmarked, p.is_doubtful, p.is_blank, p.personal_note, p.explanation_highlights`;
     let rows = [];
     let title = String(req.body.title || '').trim();
+    let stageMeta = null;
 
     if (source === 'single' && questionId) {
       const r = await query(`
-        SELECT q.*, p.is_bookmarked, p.is_doubtful
+        SELECT q.*, ${pCols}
         FROM questions q
         LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
         WHERE q.id = $2 AND q.status = 'published'
@@ -738,7 +796,7 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       title = title || 'تمرین سوال انتخابی';
     } else if (questionIds && questionIds.length > 0) {
       const r = await query(`
-        SELECT q.*, p.is_bookmarked, p.is_doubtful
+        SELECT q.*, ${pCols}
         FROM questions q
         LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
         WHERE q.id = ANY($2::text[]) AND q.status = 'published'
@@ -751,7 +809,7 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       if (!lesson) return res.status(404).json({ error: 'درسنامه یافت نشد.' });
       const linked = Array.isArray(lesson.linked_question_ids) ? lesson.linked_question_ids : [];
       const r = await query(`
-        SELECT q.*, p.is_bookmarked, p.is_doubtful,
+        SELECT q.*, ${pCols},
           CASE
             WHEN q.id = ANY($2::text[]) THEN 1
             WHEN q.subject_id = $3 AND q.subtopic = $4 THEN 2
@@ -766,8 +824,104 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       `, [userId, linked, lesson.subject_id, lesson.subtopic, Math.min(requestedCount, 20)]);
       rows = r.rows;
       title = title || `تست‌های ${lesson.subtopic}`;
+    } else if (source === 'stage') {
+      const track = req.body.track === 'preintern' ? 'preintern' : 'residency';
+      const stageNumber = parseInt(req.body.stageNumber, 10) || 1;
+      const list = track === 'preintern' ? PREINTERN_STAGE_BLUEPRINTS : RESIDENCY_STAGE_BLUEPRINTS;
+      const bp = list.find(s => s.stage === stageNumber);
+      if (!bp) return res.status(404).json({ error: 'مرحله آزمون یافت نشد.' });
+      if (!bp.free && !vip) {
+        return res.status(403).json({ error: 'این مرحله آزمون تالیفی ویژه کاربران VIP است.', vipRequired: true });
+      }
+      stageMeta = { track, stageNumber: bp.stage };
+      const limitQ = Math.min(requestedCount, bp.targetQ);
+      if (bp.subjects.includes('all')) {
+        const r = await query(`
+          SELECT q.*, ${pCols}
+          FROM questions q
+          LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
+          WHERE q.status = 'published'
+          ORDER BY RANDOM()
+          LIMIT $2
+        `, [userId, limitQ]);
+        rows = r.rows;
+      } else {
+        const r = await query(`
+          SELECT q.*, ${pCols}
+          FROM questions q
+          LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
+          WHERE q.status = 'published' AND q.subject_id = ANY($2::text[])
+          ORDER BY RANDOM()
+          LIMIT $3
+        `, [userId, bp.subjects, limitQ]);
+        rows = r.rows;
+        if (rows.length < Math.min(limitQ, 6)) {
+          const picked = rows.map(x => x.id);
+          const extra = await query(`
+            SELECT q.*, ${pCols}
+            FROM questions q
+            LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
+            WHERE q.status = 'published' AND NOT (q.id = ANY($2::text[]))
+            ORDER BY RANDOM()
+            LIMIT $3
+          `, [userId, picked, Math.max(0, Math.min(limitQ, 10) - rows.length)]);
+          rows = [...rows, ...extra.rows];
+        }
+      }
+      title = title || bp.title;
+    } else if (source === 'custom') {
+      // آزمون‌ساز هوشمند در ۳ مود: درسمحور | مبحث‌محور | مروری
+      const builderMode = ['subject', 'subtopic', 'review'].includes(req.body.builderMode) ? req.body.builderMode : 'subject';
+      const subjectIds = Array.isArray(req.body.subjectIds) ? req.body.subjectIds.map(String).filter(Boolean).slice(0, 20) : [];
+      const subtopics = Array.isArray(req.body.subtopics) ? req.body.subtopics.map(String).filter(Boolean).slice(0, 40) : [];
+      const reviewBuckets = Array.isArray(req.body.reviewBuckets) ? req.body.reviewBuckets.map(String).filter(Boolean) : [];
+      const difficulty = ['easy', 'medium', 'hard'].includes(req.body.difficulty) ? req.body.difficulty : null;
+      const cycle54Only = Boolean(req.body.cycle54Only);
+
+      const conds = [`q.status = 'published'`];
+      const params = [userId];
+      let idx = 2;
+
+      if (builderMode === 'subject' && subjectIds.length > 0) {
+        conds.push(`q.subject_id = ANY($${idx++}::text[])`);
+        params.push(subjectIds);
+      } else if (builderMode === 'subtopic' && subtopics.length > 0) {
+        conds.push(`q.subtopic = ANY($${idx++}::text[])`);
+        params.push(subtopics);
+      } else if (builderMode === 'review' && req.user) {
+        const reviewOr = [];
+        if (reviewBuckets.includes('wrong')) reviewOr.push(`p.is_correct = FALSE`);
+        if (reviewBuckets.includes('blank')) reviewOr.push(`p.is_blank = TRUE`);
+        if (reviewBuckets.includes('hard')) reviewOr.push(`(p.answered_at IS NOT NULL AND q.difficulty = 'hard')`);
+        if (reviewBuckets.includes('doubtful')) reviewOr.push(`p.is_doubtful = TRUE`);
+        if (reviewBuckets.includes('bookmarked')) reviewOr.push(`p.is_bookmarked = TRUE`);
+        if (reviewOr.length > 0) conds.push(`(${reviewOr.join(' OR ')})`);
+      }
+
+      if (difficulty) {
+        conds.push(`q.difficulty = $${idx++}`);
+        params.push(difficulty);
+      }
+      if (cycle54Only) {
+        conds.push(`q.cycle54_tag = TRUE`);
+      }
+      if (onlyUnsolved && req.user && builderMode !== 'review') {
+        conds.push(`p.answered_at IS NULL`);
+      }
+
+      params.push(requestedCount);
+      const r = await query(`
+        SELECT q.*, ${pCols}
+        FROM questions q
+        LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
+        WHERE ${conds.join(' AND ')}
+        ORDER BY (CASE WHEN p.answered_at IS NULL THEN 0 ELSE 1 END), RANDOM()
+        LIMIT $${idx}
+      `, params);
+      rows = r.rows;
+      const modeNames = { subject: 'درسمحور', subtopic: 'مبحث‌محور', review: 'مروری' };
+      title = title || `آزمون هوشمند ${modeNames[builderMode]} (${rows.length} تست)`;
     } else if (source === 'national') {
-      // توزیع وزنی واقعی ۱۷ درس بر اساس بودجه‌بندی ۲۰۰ سوالی دستیاری
       const subjRes = await query('SELECT id, exam_count FROM subjects ORDER BY sort_order ASC');
       const totalWeight = subjRes.rows.reduce((acc, s) => acc + s.exam_count, 0) || 200;
       const pickedIds = new Set();
@@ -776,7 +930,7 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       for (const s of subjRes.rows) {
         const quota = Math.max(1, Math.round((s.exam_count / totalWeight) * requestedCount));
         const r = await query(`
-          SELECT q.*, p.is_bookmarked, p.is_doubtful
+          SELECT q.*, ${pCols}
           FROM questions q
           LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
           WHERE q.status = 'published' AND q.subject_id = $2
@@ -790,11 +944,10 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
           }
         }
       }
-      // اگر بانک هنوز کمتر از سهمیه برخی دروس داشت، از بقیه دروس تکمیل می‌کنیم
       if (pickedRows.length < requestedCount) {
         const remaining = requestedCount - pickedRows.length;
         const extra = await query(`
-          SELECT q.*, p.is_bookmarked, p.is_doubtful
+          SELECT q.*, ${pCols}
           FROM questions q
           LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
           WHERE q.status = 'published' AND NOT (q.id = ANY($2::text[]))
@@ -807,7 +960,7 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       title = title || `شبیه‌ساز آزمون کشوری دوره ۵۴ (${rows.length} سوال)`;
     } else if (source === 'fsrs' && req.user) {
       const r = await query(`
-        SELECT q.*, p.is_bookmarked, p.is_doubtful
+        SELECT q.*, ${pCols}
         FROM user_question_progress p
         JOIN questions q ON q.id = p.question_id
         WHERE p.user_id = $1 AND q.status = 'published'
@@ -819,7 +972,7 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       title = title || 'مرور هوشمند FSRS';
     } else if (source === 'mistakes' && req.user) {
       const r = await query(`
-        SELECT q.*, p.is_bookmarked, p.is_doubtful
+        SELECT q.*, ${pCols}
         FROM user_question_progress p
         JOIN questions q ON q.id = p.question_id
         WHERE p.user_id = $1 AND q.status = 'published' AND (p.is_correct = FALSE OR p.is_doubtful = TRUE)
@@ -828,9 +981,31 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       `, [userId, requestedCount]);
       rows = r.rows;
       title = title || 'مرور غلط‌ها و شک‌دارها';
+    } else if (source === 'blank' && req.user) {
+      const r = await query(`
+        SELECT q.*, ${pCols}
+        FROM user_question_progress p
+        JOIN questions q ON q.id = p.question_id
+        WHERE p.user_id = $1 AND q.status = 'published' AND p.is_blank = TRUE
+        ORDER BY p.last_reviewed_at DESC NULLS LAST
+        LIMIT $2
+      `, [userId, requestedCount]);
+      rows = r.rows;
+      title = title || 'باکس تست‌های سفید (نزده در آزمون)';
+    } else if (source === 'hard' && req.user) {
+      const r = await query(`
+        SELECT q.*, ${pCols}
+        FROM user_question_progress p
+        JOIN questions q ON q.id = p.question_id
+        WHERE p.user_id = $1 AND q.status = 'published' AND p.answered_at IS NOT NULL AND q.difficulty = 'hard'
+        ORDER BY p.answered_at DESC NULLS LAST
+        LIMIT $2
+      `, [userId, requestedCount]);
+      rows = r.rows;
+      title = title || 'باکس تست‌های دشوار پاسخ‌داده‌شده';
     } else if (source === 'bookmarks' && req.user) {
       const r = await query(`
-        SELECT q.*, p.is_bookmarked, p.is_doubtful
+        SELECT q.*, ${pCols}
         FROM user_question_progress p
         JOIN questions q ON q.id = p.question_id
         WHERE p.user_id = $1 AND q.status = 'published' AND p.is_bookmarked = TRUE
@@ -840,7 +1015,6 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       rows = r.rows;
       title = title || 'تست‌های نشان‌شده';
     } else {
-      // smart | subject | cycle54
       const conds = [`q.status = 'published'`];
       const params = [userId];
       let idx = 2;
@@ -856,7 +1030,7 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       }
       params.push(requestedCount);
       const r = await query(`
-        SELECT q.*, p.is_bookmarked, p.is_doubtful
+        SELECT q.*, ${pCols}
         FROM questions q
         LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
         WHERE ${conds.join(' AND ')}
@@ -877,6 +1051,7 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       sessionId: 'qz-' + crypto.randomBytes(4).toString('hex'),
       mode,
       title,
+      stageMeta,
       totalDurationSec: questions.length * 60,
       questions
     });
@@ -922,11 +1097,12 @@ app.post('/api/quiz/answer', optionalAuth, async (req, res) => {
 
         await client.query(`
           INSERT INTO user_question_progress
-            (user_id, question_id, selected_index, is_correct, time_spent_sec, answered_at, fsrs_box, fsrs_reps, fsrs_lapses, next_review_at, last_reviewed_at, xp_awarded)
-          VALUES ($1,$2,$3,$4,$5,NOW(),$6,$7,$8,$9,NOW(),TRUE)
+            (user_id, question_id, selected_index, is_correct, is_blank, time_spent_sec, answered_at, fsrs_box, fsrs_reps, fsrs_lapses, next_review_at, last_reviewed_at, xp_awarded)
+          VALUES ($1,$2,$3,$4,FALSE,$5,NOW(),$6,$7,$8,$9,NOW(),TRUE)
           ON CONFLICT (user_id, question_id) DO UPDATE SET
             selected_index = EXCLUDED.selected_index,
             is_correct = EXCLUDED.is_correct,
+            is_blank = FALSE,
             time_spent_sec = EXCLUDED.time_spent_sec,
             answered_at = NOW(),
             fsrs_box = EXCLUDED.fsrs_box,
@@ -937,18 +1113,49 @@ app.post('/api/quiz/answer', optionalAuth, async (req, res) => {
             xp_awarded = TRUE
         `, [req.user.id, q.id, selectedIndex, isCorrect, timeSpentSec, nextFsrs.box, nextFsrs.reps, nextFsrs.lapses, nextFsrs.nextReviewAt]);
 
+        await recordDailyActivity(client.query.bind(client), {
+          userId: req.user.id,
+          subjectId: q.subject_id,
+          tests: 1,
+          correct: isCorrect ? 1 : 0,
+          wrong: isCorrect ? 0 : 1,
+          blank: 0,
+          studySeconds: Math.min(300, timeSpentSec)
+        });
+
         if (delta > 0) {
           await client.query('UPDATE users SET xp = xp + $1 WHERE id = $2', [delta, req.user.id]);
           req.user.xp = (req.user.xp || 0) + delta;
         }
         await updateStreakIfNeeded(req.user, client);
 
-        return { nextFsrs, delta };
+        return {
+          nextFsrs,
+          delta,
+          personalNote: prev?.personal_note || '',
+          explanationHighlights: normalizeExplanationHighlights(prev?.explanation_highlights)
+        };
       });
 
       fsrs = txRes.nextFsrs;
       xpDelta = txRes.delta;
       updatedUser = sanitizeUser(req.user);
+      return res.json({
+        questionId: q.id,
+        isCorrect,
+        correctIndex: Number(q.correct_index),
+        locked,
+        reference: q.reference,
+        explanation: locked
+          ? 'پاسخ تشریحی رفرنس‌دار، کادر تله طراح و تحلیل استاد هوشمند مخصوص کاربران اشتراک ویژه (VIP) است.'
+          : (q.explanation || ''),
+        trapNote: locked ? null : (q.trap_note || null),
+        personalNote: txRes.personalNote,
+        explanationHighlights: txRes.explanationHighlights,
+        xpDelta,
+        fsrs,
+        user: updatedUser
+      });
     }
 
     res.json({
@@ -961,6 +1168,8 @@ app.post('/api/quiz/answer', optionalAuth, async (req, res) => {
         ? 'پاسخ تشریحی رفرنس‌دار، کادر تله طراح و تحلیل استاد هوشمند مخصوص کاربران اشتراک ویژه (VIP) است.'
         : (q.explanation || ''),
       trapNote: locked ? null : (q.trap_note || null),
+      personalNote: '',
+      explanationHighlights: [],
       xpDelta,
       fsrs,
       user: updatedUser
@@ -1022,6 +1231,7 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
     let blank = 0;
     const perQuestion = [];
     const toSave = [];
+    const blankItems = [];
 
     for (const qId of questionIds) {
       const q = qMap.get(qId);
@@ -1031,12 +1241,17 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
       const sel = hasSel ? Number(rawSel) : null;
       const isCorrect = hasSel ? sel === Number(q.correct_index) : null;
 
-      if (!hasSel) blank++;
-      else if (isCorrect) correct++;
-      else wrong++;
+      if (!hasSel) {
+        blank++;
+        blankItems.push({ qId: q.id, subjectId: q.subject_id });
+      } else if (isCorrect) {
+        correct++;
+      } else {
+        wrong++;
+      }
 
       if (hasSel) {
-        toSave.push({ qId: q.id, sel, isCorrect });
+        toSave.push({ qId: q.id, subjectId: q.subject_id, sel, isCorrect });
       }
 
       const locked = Boolean(q.is_vip && !vip);
@@ -1058,16 +1273,18 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
     const pct = total ? Math.max(0, Math.round(((correct * 3 - wrong) / (total * 3)) * 100)) : 0;
     const score600 = Math.round((pct / 100) * 600);
     const avgSec = total ? Math.max(5, Math.round(elapsedSec / total)) : 30;
+    const stageMeta = req.body.stageMeta && typeof req.body.stageMeta === 'object' ? req.body.stageMeta : null;
 
     let xpGained = 0;
     let updatedUser = null;
 
-    if (req.user && toSave.length > 0) {
+    if (req.user && (toSave.length > 0 || blankItems.length > 0)) {
       await withTransaction(async (client) => {
+        const allIds = [...toSave.map(x => x.qId), ...blankItems.map(x => x.qId)];
         const prevRes = await client.query(
           `SELECT question_id, fsrs_box, fsrs_reps, fsrs_lapses, xp_awarded
            FROM user_question_progress WHERE user_id = $1 AND question_id = ANY($2::text[])`,
-          [req.user.id, toSave.map(x => x.qId)]
+          [req.user.id, allIds]
         );
         const prevMap = new Map(prevRes.rows.map(r => [r.question_id, r]));
 
@@ -1079,11 +1296,12 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
           }
           await client.query(`
             INSERT INTO user_question_progress
-              (user_id, question_id, selected_index, is_correct, time_spent_sec, answered_at, fsrs_box, fsrs_reps, fsrs_lapses, next_review_at, last_reviewed_at, xp_awarded)
-            VALUES ($1,$2,$3,$4,$5,NOW(),$6,$7,$8,$9,NOW(),TRUE)
+              (user_id, question_id, selected_index, is_correct, is_blank, time_spent_sec, answered_at, fsrs_box, fsrs_reps, fsrs_lapses, next_review_at, last_reviewed_at, xp_awarded)
+            VALUES ($1,$2,$3,$4,FALSE,$5,NOW(),$6,$7,$8,$9,NOW(),TRUE)
             ON CONFLICT (user_id, question_id) DO UPDATE SET
               selected_index = EXCLUDED.selected_index,
               is_correct = EXCLUDED.is_correct,
+              is_blank = FALSE,
               time_spent_sec = EXCLUDED.time_spent_sec,
               answered_at = NOW(),
               fsrs_box = EXCLUDED.fsrs_box,
@@ -1093,6 +1311,47 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
               last_reviewed_at = NOW(),
               xp_awarded = TRUE
           `, [req.user.id, item.qId, item.sel, item.isCorrect, avgSec, nextFsrs.box, nextFsrs.reps, nextFsrs.lapses, nextFsrs.nextReviewAt]);
+
+          await recordDailyActivity(client.query.bind(client), {
+            userId: req.user.id,
+            subjectId: item.subjectId,
+            tests: 1,
+            correct: item.isCorrect ? 1 : 0,
+            wrong: item.isCorrect ? 0 : 1,
+            blank: 0,
+            studySeconds: Math.min(240, avgSec)
+          });
+        }
+
+        // ثبت سوالات سفید/نزده در باکس مرور هوشمند
+        for (const bItem of blankItems) {
+          await client.query(`
+            INSERT INTO user_question_progress
+              (user_id, question_id, is_blank, last_reviewed_at, next_review_at)
+            VALUES ($1, $2, TRUE, NOW(), NOW() + INTERVAL '12 hours')
+            ON CONFLICT (user_id, question_id) DO UPDATE SET
+              is_blank = TRUE,
+              last_reviewed_at = NOW(),
+              next_review_at = COALESCE(user_question_progress.next_review_at, NOW() + INTERVAL '12 hours')
+          `, [req.user.id, bItem.qId]);
+
+          await recordDailyActivity(client.query.bind(client), {
+            userId: req.user.id,
+            subjectId: bItem.subjectId,
+            tests: 0,
+            correct: 0,
+            wrong: 0,
+            blank: 1,
+            studySeconds: Math.min(60, avgSec)
+          });
+        }
+
+        if (stageMeta && ['residency', 'preintern'].includes(stageMeta.track) && Number.isInteger(Number(stageMeta.stageNumber))) {
+          const attId = 'st-' + crypto.randomBytes(5).toString('hex');
+          await client.query(`
+            INSERT INTO user_stage_attempts (id, user_id, track, stage_number, score600, pct, correct_count, wrong_count, blank_count)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          `, [attId, req.user.id, stageMeta.track, Number(stageMeta.stageNumber), score600, pct, correct, wrong, blank]);
         }
 
         if (xpGained > 0) {
@@ -1249,7 +1508,381 @@ app.post('/api/progress/merge', requireAuth, async (req, res) => {
   }
 });
 
-// ================= AI Clinical Tutor (Auth + VIP Protected + Timeout) =================
+// ================= Advanced Features: MedoMind, Capsules, Exam Stages, Smart Review, Daily & 27D Study Assistant =================
+
+function formatStudyCapsuleRow(row) {
+  const linked = Array.isArray(row.linked_question_ids) ? row.linked_question_ids : [];
+  return {
+    id: row.id,
+    conceptId: row.concept_id,
+    subjectId: row.subject_id,
+    microTopic: row.micro_topic || 'مبحث بالینی',
+    title: row.title,
+    reference: row.reference || row.cycle54_chapter || '',
+    cycle54Chapter: row.cycle54_chapter || row.reference || '',
+    durationMin: Number(row.duration_min) || 4,
+    summary: row.summary || '',
+    initialTest: row.initial_test || null,
+    goldStandard: row.gold_standard || null,
+    firstLineTherapy: row.first_line_therapy || null,
+    contraindications: Array.isArray(row.contraindications) ? row.contraindications : [],
+    iranGuidelineNotes: row.iran_guideline_notes || null,
+    keyTable: row.key_table || null,
+    takeaways: Array.isArray(row.takeaways) ? row.takeaways : [],
+    clinicalTraps: Array.isArray(row.clinical_traps) ? row.clinical_traps : [],
+    linkedQuestionIds: linked,
+    embeddedQuestionId: linked[0] || null,
+    rawCapsuleJson: row.raw_capsule_json || null,
+    fromDb: true,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+// ۱. کاتالوگ مدومایند، کپسول میکرومبحثی، برنامه ۲۱/۱۶ مرحله آزمون و فهرست زیرمباحث برای آزمون‌ساز هوشمند
+app.get('/api/features/catalog', optionalAuth, async (req, res) => {
+  try {
+    const vip = isUserVip(req.user);
+    const [subtopicRes, attemptsRes, dbCapsulesRes] = await Promise.all([
+      query(`
+        SELECT subject_id, subtopic, COUNT(*)::int AS count
+        FROM questions
+        WHERE status = 'published'
+        GROUP BY subject_id, subtopic
+        ORDER BY subject_id ASC, count DESC
+      `),
+      req.user
+        ? query(`
+            SELECT track, stage_number, MAX(score600)::int AS best_score600, MAX(pct)::int AS best_pct, COUNT(*)::int AS attempts, MAX(completed_at) AS last_at
+            FROM user_stage_attempts
+            WHERE user_id = $1
+            GROUP BY track, stage_number
+          `, [req.user.id])
+        : Promise.resolve({ rows: [] }),
+      query(`SELECT * FROM study_capsules ORDER BY updated_at DESC, created_at DESC`)
+    ]);
+
+    const attMap = new Map(attemptsRes.rows.map(r => [`${r.track}:${r.stage_number}`, r]));
+    const decorateStages = (list, track) => list.map(s => {
+      const a = attMap.get(`${track}:${s.stage}`);
+      return {
+        ...s,
+        track,
+        locked: Boolean(!s.free && !vip),
+        bestScore600: a ? a.best_score600 : null,
+        bestPct: a ? a.best_pct : null,
+        attempts: a ? a.attempts : 0,
+        lastAt: a ? a.last_at : null
+      };
+    });
+
+    const dbCapsules = dbCapsulesRes.rows.map(formatStudyCapsuleRow);
+    const seenCapKeys = new Set(dbCapsules.flatMap(c => [c.id, c.conceptId].filter(Boolean)));
+    const mergedCapsules = [
+      ...dbCapsules,
+      ...CAPSULES.filter(c => !seenCapKeys.has(c.id))
+    ];
+
+    res.json({
+      mindmaps: MINDMAPS,
+      capsules: mergedCapsules,
+      examStages: {
+        residency: decorateStages(RESIDENCY_STAGE_BLUEPRINTS, 'residency'),
+        preintern: decorateStages(PREINTERN_STAGE_BLUEPRINTS, 'preintern')
+      },
+      subtopics: subtopicRes.rows.map(r => ({
+        subjectId: r.subject_id,
+        subtopic: r.subtopic,
+        count: r.count
+      }))
+    });
+  } catch (err) {
+    console.error('Features catalog error:', err);
+    res.status(500).json({ error: 'خطا در دریافت کاتالوگ امکانات.' });
+  }
+});
+
+// ۲. نمونه تصادفی رایگان پاسخنامه تشریحی (پاسخ تشریحی اما متفاوت!)
+app.get('/api/quiz/random-sample', optionalAuth, async (req, res) => {
+  try {
+    const userId = req.user?.id || '__guest__';
+    const r = await query(`
+      SELECT q.*, p.is_bookmarked, p.is_doubtful, p.is_blank, p.personal_note, p.explanation_highlights
+      FROM questions q
+      LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
+      WHERE q.status = 'published' AND q.is_vip = FALSE
+      ORDER BY RANDOM()
+      LIMIT 1
+    `, [userId]);
+    const row = r.rows[0];
+    if (!row) return res.status(404).json({ error: 'سوال نمونه‌ای یافت نشد.' });
+    res.json({
+      question: formatQuestionForClient(row, { includeSolution: true, isVipUser: true })
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'خطا در دریافت سوال نمونه.' });
+  }
+});
+
+// ۳. ذخیره یادداشت / رمزگذاری شخصی روی هر تست
+app.post('/api/progress/note', requireAuth, async (req, res) => {
+  try {
+    const questionId = String(req.body.questionId || '').trim();
+    const note = String(req.body.note || '').trim().slice(0, 1500);
+    const qCheck = await query('SELECT id FROM questions WHERE id = $1', [questionId]);
+    if (qCheck.rows.length === 0) return res.status(404).json({ error: 'سوال یافت نشد.' });
+
+    await query(`
+      INSERT INTO user_question_progress (user_id, question_id, personal_note)
+      VALUES ($1, $2, $3)
+      ON CONFLICT (user_id, question_id) DO UPDATE SET personal_note = EXCLUDED.personal_note
+    `, [req.user.id, questionId, note]);
+
+    res.json({ questionId, note, message: note ? 'یادداشت شخصی ذخیره شد.' : 'یادداشت پاک شد.' });
+  } catch {
+    res.status(500).json({ error: 'خطا در ذخیره یادداشت شخصی.' });
+  }
+});
+
+// ۴. هایلایت دبل‌تپ و رنگی روی جملات پاسخنامه تشریحی
+app.post('/api/progress/explanation-highlight', requireAuth, async (req, res) => {
+  try {
+    const questionId = String(req.body.questionId || '').trim();
+    const segmentIndex = Number(req.body.segmentIndex);
+    const color = String(req.body.color || 'amber').trim();
+    if (!Number.isInteger(segmentIndex) || segmentIndex < 0 || segmentIndex > 200) {
+      return res.status(400).json({ error: 'شماره بخش پاسخنامه نامعتبر است.' });
+    }
+    const qCheck = await query('SELECT id FROM questions WHERE id = $1', [questionId]);
+    if (qCheck.rows.length === 0) return res.status(404).json({ error: 'سوال یافت نشد.' });
+
+    const cur = await query(
+      'SELECT explanation_highlights FROM user_question_progress WHERE user_id = $1 AND question_id = $2',
+      [req.user.id, questionId]
+    );
+    const nextList = toggleExplanationHighlight(cur.rows[0]?.explanation_highlights, segmentIndex, color);
+
+    await query(`
+      INSERT INTO user_question_progress (user_id, question_id, explanation_highlights)
+      VALUES ($1, $2, $3::jsonb)
+      ON CONFLICT (user_id, question_id) DO UPDATE SET explanation_highlights = EXCLUDED.explanation_highlights
+    `, [req.user.id, questionId, JSON.stringify(nextList)]);
+
+    res.json({ questionId, highlights: nextList });
+  } catch {
+    res.status(500).json({ error: 'خطا در ذخیره هایلایت پاسخنامه.' });
+  }
+});
+
+// ۵. ثبت زمان مطالعه درسنامه / کپسول / مدومایند برای گزارش روزانه
+app.post('/api/activity/study-time', requireAuth, async (req, res) => {
+  try {
+    const subjectId = String(req.body.subjectId || '').trim();
+    const seconds = Math.min(1800, Math.max(5, parseInt(req.body.seconds, 10) || 60));
+    const subCheck = await query('SELECT id FROM subjects WHERE id = $1', [subjectId]);
+    if (subCheck.rows.length === 0) return res.status(400).json({ error: 'درس نامعتبر است.' });
+    await recordDailyActivity(query, { userId: req.user.id, subjectId, studySeconds: seconds });
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'خطا در ثبت زمان مطالعه.' });
+  }
+});
+
+// ۶. باکس‌های مرور هوشمند (اشتباه، سفید/نزده، دشوار پاسخ‌داده‌شده، FSRS و شک‌دار)
+app.get('/api/review/boxes', optionalAuth, async (req, res) => {
+  try {
+    if (!req.user) {
+      return res.json({
+        authenticated: false,
+        boxes: { wrong: [], blank: [], hard: [], fsrs: [] }
+      });
+    }
+    const { rows } = await query(`
+      SELECT q.id, q.subject_id, q.subtopic, q.difficulty, q.stem, q.year,
+             p.is_correct, p.is_blank, p.is_doubtful, p.is_bookmarked, p.fsrs_box, p.next_review_at, p.answered_at, p.personal_note
+      FROM user_question_progress p
+      JOIN questions q ON q.id = p.question_id
+      WHERE p.user_id = $1 AND q.status = 'published'
+      ORDER BY p.last_reviewed_at DESC NULLS LAST, p.answered_at DESC NULLS LAST
+    `, [req.user.id]);
+
+    const now = Date.now();
+    const mapPreview = r => ({
+      id: r.id,
+      subjectId: r.subject_id,
+      subtopic: r.subtopic,
+      difficulty: r.difficulty,
+      year: r.year,
+      stemPreview: r.stem.length > 120 ? r.stem.slice(0, 120) + '...' : r.stem,
+      hasNote: Boolean(r.personal_note && r.personal_note.trim())
+    });
+
+    const wrong = rows.filter(r => r.is_correct === false).map(mapPreview);
+    const blank = rows.filter(r => r.is_blank === true).map(mapPreview);
+    const hard = rows.filter(r => r.answered_at !== null && r.difficulty === 'hard').map(mapPreview);
+    const fsrs = rows.filter(r =>
+      r.is_doubtful === true ||
+      (r.next_review_at && new Date(r.next_review_at).getTime() <= now) ||
+      (r.answered_at !== null && Number(r.fsrs_box) <= 1)
+    ).map(mapPreview);
+
+    res.json({
+      authenticated: true,
+      boxes: { wrong, blank, hard, fsrs }
+    });
+  } catch (err) {
+    console.error('Review boxes error:', err);
+    res.status(500).json({ error: 'خطا در دریافت باکس‌های مرور هوشمند.' });
+  }
+});
+
+// ۷. صفحه بوکمارک‌ها و یادداشت‌های من با تفکیک مبحثی هوشمند
+app.get('/api/bookmarks', optionalAuth, async (req, res) => {
+  try {
+    if (!req.user) {
+      return res.json({ authenticated: false, items: [] });
+    }
+    const filter = req.query.filter === 'notes' ? 'notes' : 'bookmarks';
+    const whereClause = filter === 'notes'
+      ? `p.user_id = $1 AND q.status = 'published' AND COALESCE(LENGTH(TRIM(p.personal_note)), 0) > 0`
+      : `p.user_id = $1 AND q.status = 'published' AND p.is_bookmarked = TRUE`;
+
+    const { rows } = await query(`
+      SELECT q.id, q.subject_id, q.subtopic, q.year, q.difficulty, q.stem, q.reference, q.is_vip,
+             p.is_correct, p.answered_at, p.is_bookmarked, p.is_doubtful, p.personal_note, p.explanation_highlights
+      FROM user_question_progress p
+      JOIN questions q ON q.id = p.question_id
+      WHERE ${whereClause}
+      ORDER BY q.subject_id ASC, q.subtopic ASC, p.answered_at DESC NULLS LAST
+    `, [req.user.id]);
+
+    res.json({
+      authenticated: true,
+      items: rows.map(r => ({
+        id: r.id,
+        subjectId: r.subject_id,
+        subtopic: r.subtopic,
+        year: r.year,
+        difficulty: r.difficulty,
+        reference: r.reference,
+        stemPreview: r.stem.length > 140 ? r.stem.slice(0, 140) + '...' : r.stem,
+        isBookmarked: Boolean(r.is_bookmarked),
+        isDoubtful: Boolean(r.is_doubtful),
+        userStatus: r.answered_at ? (r.is_correct ? 'correct' : 'wrong') : 'unsolved',
+        personalNote: r.personal_note || '',
+        highlightCount: Array.isArray(r.explanation_highlights) ? r.explanation_highlights.length : 0
+      }))
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'خطا در دریافت بوکمارک‌ها.' });
+  }
+});
+
+// ۸. گزارش و آنالیز مو به موی عملکرد روزانه
+app.get('/api/analytics/daily', optionalAuth, async (req, res) => {
+  try {
+    const subjRes = await query('SELECT id, name, color FROM subjects ORDER BY sort_order ASC');
+    const todayStr = getTehranDateString();
+    if (!req.user) {
+      return res.json({
+        authenticated: false,
+        report: summarizeDailyReport([], subjRes.rows, todayStr)
+      });
+    }
+    const { rows } = await query(`
+      SELECT activity_date, subject_id, tests_count, correct_count, wrong_count, blank_count, study_seconds
+      FROM user_daily_activity
+      WHERE user_id = $1
+      ORDER BY activity_date DESC
+      LIMIT 120
+    `, [req.user.id]);
+
+    res.json({
+      authenticated: true,
+      report: summarizeDailyReport(rows, subjRes.rows, todayStr)
+    });
+  } catch (err) {
+    console.error('Daily analytics error:', err);
+    res.status(500).json({ error: 'خطا در دریافت گزارش روزانه.' });
+  }
+});
+
+// ۹. دستیار مطالعه شخصی (تحلیل ۲۷ زمینه + چارت + جدول + نقشه راه شخصی)
+app.get('/api/analytics/assistant', optionalAuth, async (req, res) => {
+  try {
+    const [subjRes, metaRes, totalQRes] = await Promise.all([
+      query(`
+        SELECT s.*, COALESCE(qagg.cnt, 0)::int AS available_questions
+        FROM subjects s
+        LEFT JOIN (SELECT subject_id, COUNT(*) AS cnt FROM questions WHERE status = 'published' GROUP BY subject_id) qagg ON qagg.subject_id = s.id
+        ORDER BY s.sort_order ASC
+      `),
+      query(`SELECT value FROM app_meta WHERE key = 'main'`),
+      query(`SELECT COUNT(*)::int AS total FROM questions WHERE status = 'published'`)
+    ]);
+
+    const meta = metaRes.rows[0]?.value || {};
+    const examTs = meta.examDate ? new Date(meta.examDate).getTime() : Date.now() + 150 * 86400000;
+    const daysLeft = Math.max(1, Math.ceil((examTs - Date.now()) / 86400000));
+
+    let progressRows = [];
+    let dailyRows = [];
+    if (req.user) {
+      const [pRes, dRes] = await Promise.all([
+        query(`
+          SELECT p.*, q.subject_id, q.difficulty, q.cycle54_tag
+          FROM user_question_progress p
+          JOIN questions q ON q.id = p.question_id
+          WHERE p.user_id = $1 AND q.status = 'published'
+        `, [req.user.id]),
+        query(`
+          SELECT activity_date, subject_id, tests_count, study_seconds
+          FROM user_daily_activity
+          WHERE user_id = $1
+          ORDER BY activity_date DESC
+          LIMIT 60
+        `, [req.user.id])
+      ]);
+      progressRows = pRes.rows;
+      dailyRows = dRes.rows;
+    }
+
+    const report = buildStudyAssistantReport({
+      subjects: subjRes.rows.map(s => ({
+        id: s.id,
+        name: s.name,
+        weight: s.weight,
+        count: s.exam_count,
+        cycle54New: Boolean(s.cycle54_new),
+        color: s.color,
+        availableQuestions: s.available_questions
+      })),
+      progressRows,
+      dailyRows,
+      daysLeft,
+      totalBank: totalQRes.rows[0]?.total || 0
+    });
+
+    res.json({
+      authenticated: Boolean(req.user),
+      report
+    });
+  } catch (err) {
+    console.error('Study assistant error:', err);
+    res.status(500).json({ error: 'خطا در تحلیل دستیار مطالعه.' });
+  }
+});
+
+async function loadAiConfig() {
+  try {
+    const { rows } = await query(`SELECT value FROM app_meta WHERE key = 'ai_config'`);
+    return sanitizeAiConfig(rows[0]?.value || {});
+  } catch {
+    return sanitizeAiConfig({});
+  }
+}
+
+// ================= AI Clinical Tutor (Auth + VIP Protected + @google/genai / Admin Manual API) =================
 app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
   try {
     const { questionId, lessonId } = req.body;
@@ -1280,48 +1913,468 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
     const contextText = question
       ? `سوال دستیاری: ${question.stem}\nگزینه‌ها: ${(question.options || []).join(' | ')}\nپاسخ صحیح: ${(question.options || [])[question.correct_index]}\nمنبع: ${question.reference}\nتوضیح: ${question.explanation}`
       : lesson
-        ? `درسنامه: ${lesson.title}\nمنبع: ${lesson.reference}\nنکات: ${(lesson.pearls || []).join(' - ')}`
+        ? `درسنامه: ${lesson.title}\nمنبع: ${lesson.reference}\nاولین اقدام: ${lesson.first_step || ''}\nدرمان: ${lesson.best_treatment || ''}\nتله طراح: ${lesson.trap || ''}\nنکات: ${(lesson.pearls || []).join(' - ')}`
         : 'آزمون دستیاری پزشکی ایران دوره ۵۴';
 
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (apiKey) {
-      try {
-        const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-        const body = {
-          contents: [{
-            role: 'user',
-            parts: [{
-              text: `تو استاد برتر آزمون دستیاری پزشکی ایران (دوره ۵۴ - رفرنس‌های هریسون ۲۲، لارنس ۷، امینوف ۱۱، نلسون ۹، بکمن ۹) هستی. کوتاه، دقیق، بالینی و به فارسی روان پاسخ بده.\n\nزمینه:\n${contextText}\n\nسوال داوطلب:\n${prompt}`
-            }]
-          }]
-        };
-        const resp = await fetchWithTimeout(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
-        }, 20000);
-        const data = await resp.json();
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) return res.json({ reply: text, source: 'gemini' });
-      } catch (err) {
-        console.error('Gemini API error:', err.message);
+    const aiConfig = await loadAiConfig();
+    const { text, engineInfo } = await generateTextWithAi({
+      config: aiConfig,
+      systemInstruction: 'تو استاد برتر آزمون دستیاری پزشکی ایران (دوره ۵۴ - رفرنس‌های هریسون ۲۲، لارنس ۷، امینوف ۱۱، نلسون ۹، بکمن ۹) هستی. کوتاه، دقیق، بالینی و به فارسی روان پاسخ بده.',
+      prompt: `زمینه:\n${contextText}\n\nسوال داوطلب:\n${prompt}`,
+      expectJson: false
+    });
+    res.json({ reply: text, source: engineInfo.mode === 'manual' ? 'manual-api' : 'gemini', model: engineInfo.model });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message || 'خطا در پردازش سوال بالینی.' });
+  }
+});
+
+// ================= AI Residency Question Generator Engine (Lesson + National Exam Alignment) =================
+app.get('/api/ai/status', requireAuth, async (req, res) => {
+  try {
+    const aiConfig = await loadAiConfig();
+    const runtime = getAiRuntimeStatus(aiConfig);
+    const isAdmin = req.user.role === 'admin';
+    const vip = isUserVip(req.user);
+    const today = getTehranDateString();
+
+    const [usageRes, countsRes] = await Promise.all([
+      query('SELECT generations_count FROM user_ai_usage WHERE user_id = $1 AND usage_date = $2', [req.user.id, today]),
+      query(`
+        SELECT
+          (SELECT COUNT(*)::int FROM lessons) AS total_lessons,
+          (SELECT COUNT(*)::int FROM questions WHERE status = 'published') AS total_benchmarks
+      `)
+    ]);
+
+    const usedToday = usageRes.rows[0]?.generations_count || 0;
+    const accessAllowed = isAdmin
+      || runtime.userAccess === 'all'
+      || (runtime.userAccess === 'vip' && vip);
+
+    res.json({
+      enabled: runtime.activeReady,
+      accessAllowed,
+      userAccess: runtime.userAccess,
+      isAdmin,
+      usedToday,
+      dailyQuota: isAdmin ? 999 : runtime.dailyUserQuota,
+      remainingToday: isAdmin ? 999 : Math.max(0, runtime.dailyUserQuota - usedToday),
+      totalLessons: countsRes.rows[0]?.total_lessons || 0,
+      totalBenchmarks: countsRes.rows[0]?.total_benchmarks || 0
+    });
+  } catch {
+    res.status(500).json({ error: 'خطا در بررسی وضعیت موتور سوال‌سازی هوشمند.' });
+  }
+});
+
+app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) => {
+  try {
+    const aiConfig = await loadAiConfig();
+    const runtime = getAiRuntimeStatus(aiConfig);
+    const isAdmin = req.user.role === 'admin';
+    const vip = isUserVip(req.user);
+
+    if (!isAdmin) {
+      if (runtime.userAccess === 'admin_only') {
+        return res.status(403).json({ error: 'موتور سوال‌سازی هوشمند در حال حاضر فقط برای مدیران سیستم فعال است.' });
+      }
+      if (runtime.userAccess === 'vip' && !vip) {
+        return res.status(403).json({ error: 'استفاده از موتور سوال‌سازی هوشمند ویژه مشترکین VIP است.', vipRequired: true });
       }
     }
 
-    let fallback = 'تحلیل بالینی بر اساس رفرنس دوره ۵۴:\n';
-    if (question) {
-      fallback += `• نکته کلیدی (${question.reference}): ${question.explanation}\n`;
-      if (question.trap_note) fallback += `• تله طراح: ${question.trap_note}\n`;
-      fallback += '\n💡 برای فعال‌سازی پاسخ‌گویی زنده هوش مصنوعی، کلید GEMINI_API_KEY را در تنظیمات سرور وارد کنید.';
-    } else if (lesson) {
-      fallback += `• اولین اقدام: ${lesson.first_step}\n• بهترین درمان: ${lesson.best_treatment}\n• تله آزمون: ${lesson.trap}`;
-    } else {
-      fallback += 'سوال شما دریافت شد. برای پاسخگویی پیشرفته زنده، کلید GEMINI_API_KEY را در محیط سرور تنظیم کنید.';
+    const today = getTehranDateString();
+    if (!isAdmin) {
+      const usageRes = await query(
+        'SELECT generations_count FROM user_ai_usage WHERE user_id = $1 AND usage_date = $2',
+        [req.user.id, today]
+      );
+      const usedToday = usageRes.rows[0]?.generations_count || 0;
+      if (usedToday >= runtime.dailyUserQuota) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت تولید سوال) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
     }
-    res.json({ reply: fallback, source: 'local-clinical-engine' });
+
+    const lessonId = String(req.body.lessonId || '').trim();
+    if (!lessonId) {
+      return res.status(400).json({ error: 'لطفاً یک درسنامه را به عنوان منبع سوال‌سازی انتخاب کنید.' });
+    }
+
+    const lessonRes = await query('SELECT * FROM lessons WHERE id = $1', [lessonId]);
+    const lesson = lessonRes.rows[0];
+    if (!lesson) {
+      return res.status(404).json({ error: 'درسنامه انتخاب‌شده یافت نشد.' });
+    }
+    if (lesson.is_vip && !vip && !isAdmin) {
+      return res.status(403).json({ error: 'این درسنامه ویژه مشترکین VIP است.', vipRequired: true });
+    }
+
+    const maxAllowedCount = isAdmin ? 10 : 5;
+    const count = Math.max(1, Math.min(maxAllowedCount, Number(req.body.count) || 3));
+    const difficulty = ['easy', 'medium', 'hard', 'mixed'].includes(req.body.difficulty)
+      ? req.body.difficulty
+      : 'mixed';
+    const style = ['konkur_mirror', 'clinical_vignette', 'first_step', 'treatment'].includes(req.body.style)
+      ? req.body.style
+      : 'konkur_mirror';
+
+    const [subjectsRes, candidatesRes] = await Promise.all([
+      query('SELECT id, name FROM subjects'),
+      query(
+        `SELECT id, subject_id, subtopic, year, difficulty, reference, stem, options, correct_index
+         FROM questions
+         WHERE subject_id = $1 AND status = 'published'
+         ORDER BY created_at DESC
+         LIMIT 250`,
+        [lesson.subject_id]
+      )
+    ]);
+
+    const validSubjectIds = new Set(subjectsRes.rows.map((s) => s.id));
+    const subjectRow = subjectsRes.rows.find((s) => s.id === lesson.subject_id);
+    const subjectName = subjectRow ? subjectRow.name : lesson.subject_id;
+
+    const result = await generateAlignedQuestions({
+      config: aiConfig,
+      lesson,
+      subjectName,
+      candidateQuestions: candidatesRes.rows,
+      validSubjectIds,
+      count,
+      difficulty,
+      style
+    });
+
+    // Record daily usage after successful generation
+    await query(
+      `INSERT INTO user_ai_usage (user_id, usage_date, generations_count, updated_at)
+       VALUES ($1, $2, 1, NOW())
+       ON CONFLICT (user_id, usage_date)
+       DO UPDATE SET generations_count = user_ai_usage.generations_count + 1, updated_at = NOW()`,
+      [req.user.id, today]
+    );
+
+    res.json({
+      lesson: {
+        id: lesson.id,
+        subjectId: lesson.subject_id,
+        subjectName,
+        title: lesson.title,
+        subtopic: lesson.subtopic,
+        reference: lesson.reference
+      },
+      questions: result.questions,
+      benchmarksUsed: result.benchmarksUsed,
+      engineInfo: isAdmin ? result.engineInfo : { mode: 'managed' }
+    });
   } catch (err) {
-    res.status(500).json({ error: 'خطا در پردازش سوال بالینی.' });
+    res.status(err.status || 500).json({ error: err.message || 'خطا در تولید سوالات هوشمند.' });
+  }
+});
+
+// ذخیره سوالات تولیدشده توسط AI در بانک سوالات عمومی و اتصال به درسنامه (ویژه ادمین)
+app.post('/api/admin/ai/save-generated', requireAdmin, async (req, res) => {
+  try {
+    const rawQuestions = Array.isArray(req.body.questions) ? req.body.questions : [];
+    const lessonId = String(req.body.lessonId || '').trim();
+    if (!rawQuestions.length || rawQuestions.length > 25) {
+      return res.status(400).json({ error: 'حداقل ۱ و حداکثر ۲۵ سوال برای ذخیره ارسال کنید.' });
+    }
+
+    const subjRes = await query('SELECT id FROM subjects');
+    const validSubjectIds = new Set(subjRes.rows.map((r) => r.id));
+    const analysis = analyzeQuestionsBatch(rawQuestions, { validSubjectIds });
+    if (analysis.validQuestions.length === 0) {
+      return res.status(400).json({ error: 'هیچ سوال معتبری برای ثبت در بانک وجود نداشت.' });
+    }
+
+    const savedIds = [];
+    let skippedDuplicates = 0;
+
+    await withTransaction(async (client) => {
+      for (let i = 0; i < analysis.validQuestions.length; i++) {
+        const q = analysis.validQuestions[i].question;
+        const stemHash = computeStemHash(q.subjectId, q.stem);
+        const newId = 'q-ai-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
+        const sp = `sp_ai_save_${i}`;
+        await client.query(`SAVEPOINT ${sp}`);
+        try {
+          const ins = await client.query(
+            `INSERT INTO questions
+              (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published')
+             ON CONFLICT (stem_hash) DO NOTHING
+             RETURNING id`,
+            [
+              newId, q.subjectId, q.subtopic, q.year, q.difficulty, Boolean(q.isVip), Boolean(q.cycle54Tag),
+              q.reference, q.stem, stemHash, JSON.stringify(q.options), q.correctIndex,
+              q.explanation, q.trapNote, sanitizeImageUrl(q.imageUrl)
+            ]
+          );
+          await client.query(`RELEASE SAVEPOINT ${sp}`);
+          if (ins.rows.length > 0) savedIds.push(ins.rows[0].id);
+          else skippedDuplicates++;
+        } catch {
+          await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+        }
+      }
+
+      if (lessonId && savedIds.length > 0) {
+        const lRes = await client.query('SELECT linked_question_ids FROM lessons WHERE id = $1', [lessonId]);
+        if (lRes.rows.length > 0) {
+          const existing = Array.isArray(lRes.rows[0].linked_question_ids) ? lRes.rows[0].linked_question_ids : [];
+          const merged = Array.from(new Set([...existing, ...savedIds]));
+          await client.query('UPDATE lessons SET linked_question_ids = $1::jsonb, updated_at = NOW() WHERE id = $2', [JSON.stringify(merged), lessonId]);
+        }
+      }
+
+      if (savedIds.length > 0) {
+        await client.query(
+          `INSERT INTO app_meta (key, value) VALUES ('questions_seeded', 'true'::jsonb) ON CONFLICT (key) DO NOTHING`
+        );
+      }
+    });
+
+    res.status(201).json({
+      savedCount: savedIds.length,
+      skippedDuplicates,
+      savedIds,
+      message: savedIds.length > 0
+        ? `${savedIds.length} سوال هوشمند با موفقیت به بانک سوالات اضافه و به درسنامه متصل شد.`
+        : 'تمام سوالات انتخاب‌شده قبلاً در بانک سوالات ثبت شده بودند.'
+    });
+  } catch {
+    res.status(500).json({ error: 'خطا در ذخیره سوالات هوشمند در بانک تست.' });
+  }
+});
+
+// ================= AI Clinical Study Capsule Generator (Cycle 54 — 1406) =================
+app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) => {
+  try {
+    const aiConfig = await loadAiConfig();
+    const runtime = getAiRuntimeStatus(aiConfig);
+    const isAdmin = req.user.role === 'admin';
+    const vip = isUserVip(req.user);
+
+    if (!isAdmin) {
+      if (runtime.userAccess === 'admin_only') {
+        return res.status(403).json({ error: 'تولید هوشمند کپسول درسی در حال حاضر فقط برای مدیران سیستم فعال است.' });
+      }
+      if (runtime.userAccess === 'vip' && !vip) {
+        return res.status(403).json({ error: 'تولید هوشمند کپسول درسی ویژه مشترکین VIP است.', vipRequired: true });
+      }
+    }
+
+    const today = getTehranDateString();
+    if (!isAdmin) {
+      const usageRes = await query(
+        'SELECT generations_count FROM user_ai_usage WHERE user_id = $1 AND usage_date = $2',
+        [req.user.id, today]
+      );
+      const usedToday = usageRes.rows[0]?.generations_count || 0;
+      if (usedToday >= runtime.dailyUserQuota) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت تولید هوشمند) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+    }
+
+    const subjectId = String(req.body.subjectId || '').trim();
+    const rawScientificText = String(req.body.rawScientificText || '').trim();
+    const iranGuidelineText = String(req.body.iranGuidelineText || '').trim();
+    const topicTitle = String(req.body.topicTitle || '').trim().slice(0, 180);
+    const cycle54Chapter = String(req.body.cycle54Chapter || '').trim().slice(0, 220);
+    const conceptId = String(req.body.conceptId || '').trim().slice(0, 80);
+    const linkPastQuestions = req.body.linkPastQuestions !== false;
+
+    if (!subjectId) {
+      return res.status(400).json({ error: 'لطفاً درس مرتبط را انتخاب کنید.' });
+    }
+    if (rawScientificText.length < 30 || rawScientificText.length > 30000) {
+      return res.status(400).json({ error: 'متن خام علمی (StatPearls / MSD Manual) باید بین ۳۰ تا ۳۰٬۰۰۰ کاراکتر باشد.' });
+    }
+    if (iranGuidelineText.length > 15000) {
+      return res.status(400).json({ error: 'متن پروتکل کشوری وزارت بهداشت نباید بیشتر از ۱۵٬۰۰۰ کاراکتر باشد.' });
+    }
+
+    const subjRes = await query('SELECT id, name FROM subjects WHERE id = $1', [subjectId]);
+    const subjectRow = subjRes.rows[0];
+    if (!subjectRow) {
+      return res.status(400).json({ error: 'کد درس انتخاب‌شده معتبر نیست.' });
+    }
+
+    let candidateQuestions = [];
+    if (linkPastQuestions) {
+      const qRes = await query(
+        `SELECT id, subject_id, subtopic, year, difficulty, reference, stem, options, correct_index
+         FROM questions
+         WHERE subject_id = $1 AND status = 'published'
+         ORDER BY created_at DESC
+         LIMIT 250`,
+        [subjectId]
+      );
+      candidateQuestions = qRes.rows;
+    }
+
+    const result = await generateStudyCapsule({
+      config: aiConfig,
+      subjectId: subjectRow.id,
+      subjectName: subjectRow.name,
+      conceptId,
+      topicTitle,
+      cycle54Chapter,
+      rawScientificText,
+      iranGuidelineText,
+      candidateQuestions
+    });
+
+    await query(
+      `INSERT INTO user_ai_usage (user_id, usage_date, generations_count, updated_at)
+       VALUES ($1, $2, 1, NOW())
+       ON CONFLICT (user_id, usage_date)
+       DO UPDATE SET generations_count = user_ai_usage.generations_count + 1, updated_at = NOW()`,
+      [req.user.id, today]
+    );
+
+    res.json({
+      capsule: result.capsule,
+      rawJson: result.rawJson,
+      matchedQuestions: result.matchedQuestions,
+      pastQuestionsAnalyzed: result.pastQuestionsAnalyzed,
+      engineInfo: isAdmin ? result.engineInfo : { mode: 'managed' }
+    });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message || 'خطا در تولید کپسول درسی بالینی.' });
+  }
+});
+
+// ذخیره یا بروزرسانی کپسول درسی بالینی در پایگاه‌داده با شناسه یکتای concept_id (ویژه ادمین)
+app.post('/api/admin/capsules', requireAdmin, async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const payload = body.rawJson && typeof body.rawJson === 'object'
+      ? { ...body.rawJson, ...(body.capsule || {}) }
+      : (body.capsule && typeof body.capsule === 'object' ? body.capsule : body);
+
+    const subjectId = String(body.subjectId || payload.subject_id || payload.subjectId || '').trim();
+    if (!subjectId) {
+      return res.status(400).json({ error: 'انتخاب درس برای ثبت کپسول الزامی است.' });
+    }
+    const subjRes = await query('SELECT id FROM subjects WHERE id = $1', [subjectId]);
+    if (subjRes.rows.length === 0) {
+      return res.status(400).json({ error: 'کد درس نامعتبر است.' });
+    }
+
+    const requestedIds = Array.isArray(payload.matched_question_ids || payload.linkedQuestionIds)
+      ? (payload.matched_question_ids || payload.linkedQuestionIds).map(String).filter(Boolean).slice(0, 50)
+      : [];
+
+    let validQuestionRows = [];
+    if (requestedIds.length > 0) {
+      const qCheck = await query(
+        'SELECT id, year, subtopic, stem FROM questions WHERE id = ANY($1::text[])',
+        [requestedIds]
+      );
+      validQuestionRows = qCheck.rows;
+    }
+
+    const verifiedIds = validQuestionRows.map(r => r.id);
+    const sanitizedPayload = {
+      ...payload,
+      matched_question_ids: verifiedIds,
+      linkedQuestionIds: verifiedIds
+    };
+
+    const { capsule, rawJson } = normalizeStudyCapsulePayload(sanitizedPayload, {
+      subjectId,
+      fallbackConceptId: sanitizeConceptId(payload.concept_id || payload.conceptId, subjectId, payload.title),
+      fallbackTitle: payload.title,
+      fallbackChapter: payload.cycle54_reference || payload.cycle54Chapter || payload.reference,
+      candidateQuestions: validQuestionRows
+    });
+
+    if (!capsule.title || !capsule.summary) {
+      return res.status(400).json({ error: 'عنوان و خلاصه بالینی کپسول برای ثبت در دیتابیس الزامی است.' });
+    }
+
+    const newId = 'cap-ai-' + crypto.randomBytes(5).toString('hex');
+    const { rows } = await query(`
+      INSERT INTO study_capsules (
+        id, concept_id, subject_id, micro_topic, title, reference, cycle54_chapter,
+        duration_min, summary, initial_test, gold_standard, first_line_therapy,
+        contraindications, iran_guideline_notes, key_table, takeaways, clinical_traps,
+        linked_question_ids, raw_capsule_json, updated_at
+      )
+      VALUES (
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15::jsonb,$16::jsonb,$17::jsonb,$18::jsonb,$19::jsonb,NOW()
+      )
+      ON CONFLICT (concept_id) DO UPDATE SET
+        subject_id = EXCLUDED.subject_id,
+        micro_topic = EXCLUDED.micro_topic,
+        title = EXCLUDED.title,
+        reference = EXCLUDED.reference,
+        cycle54_chapter = EXCLUDED.cycle54_chapter,
+        duration_min = EXCLUDED.duration_min,
+        summary = EXCLUDED.summary,
+        initial_test = EXCLUDED.initial_test,
+        gold_standard = EXCLUDED.gold_standard,
+        first_line_therapy = EXCLUDED.first_line_therapy,
+        contraindications = EXCLUDED.contraindications,
+        iran_guideline_notes = EXCLUDED.iran_guideline_notes,
+        key_table = EXCLUDED.key_table,
+        takeaways = EXCLUDED.takeaways,
+        clinical_traps = EXCLUDED.clinical_traps,
+        linked_question_ids = EXCLUDED.linked_question_ids,
+        raw_capsule_json = EXCLUDED.raw_capsule_json,
+        updated_at = NOW()
+      RETURNING *
+    `, [
+      newId,
+      capsule.conceptId,
+      capsule.subjectId,
+      capsule.microTopic,
+      capsule.title,
+      capsule.reference,
+      capsule.cycle54Chapter,
+      capsule.durationMin,
+      capsule.summary,
+      capsule.initialTest,
+      capsule.goldStandard,
+      capsule.firstLineTherapy,
+      JSON.stringify(capsule.contraindications || []),
+      capsule.iranGuidelineNotes,
+      capsule.keyTable ? JSON.stringify(capsule.keyTable) : null,
+      JSON.stringify(capsule.takeaways || []),
+      JSON.stringify(capsule.clinicalTraps || []),
+      JSON.stringify(capsule.linkedQuestionIds || []),
+      JSON.stringify(rawJson)
+    ]);
+
+    const saved = formatStudyCapsuleRow(rows[0]);
+    res.status(201).json({
+      capsule: saved,
+      message: `کپسول درسی با شناسه یکتای «${saved.conceptId}» در پایگاه‌داده ذخیره شد و به ${saved.linkedQuestionIds.length} سوال متصل گردید.`
+    });
+  } catch (err) {
+    console.error('Save study capsule error:', err);
+    res.status(500).json({ error: 'خطا در ذخیره کپسول درسی بالینی.' });
+  }
+});
+
+app.delete('/api/admin/capsules/:id', requireAdmin, async (req, res) => {
+  try {
+    const target = String(req.params.id || '').trim();
+    const r = await query(
+      'DELETE FROM study_capsules WHERE id = $1 OR concept_id = $1 RETURNING id, concept_id',
+      [target]
+    );
+    if (r.rows.length === 0) return res.status(404).json({ error: 'کپسول درسی یافت نشد.' });
+    res.json({ message: `کپسول «${r.rows[0].concept_id}» حذف شد.` });
+  } catch {
+    res.status(500).json({ error: 'خطا در حذف کپسول درسی.' });
   }
 });
 
@@ -1634,6 +2687,8 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
       query(`SELECT value FROM app_meta WHERE key = 'main'`)
     ]);
 
+    const aiConfig = await loadAiConfig();
+
     res.json({
       stats: {
         totalUsers: uStats.rows[0]?.total_users || 0,
@@ -1645,6 +2700,8 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
         paidCount: pStats.rows[0]?.paid_count || 0
       },
       meta: metaRes.rows[0]?.value || {},
+      aiConfig: getAiRuntimeStatus(aiConfig),
+      allowedAutoModels: ALLOWED_AUTO_MODELS,
       adminCodes: codesRes.rows.map(c => ({
         code: c.code, label: c.label, maxUses: c.max_uses, usedCount: c.used_count, active: c.active
       })),
@@ -1831,6 +2888,62 @@ app.put('/api/admin/questions/:id', requireAdmin, async (req, res) => {
   }
 });
 
+app.delete('/api/admin/questions', requireAdmin, async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    if (body.confirmAll !== true) {
+      return res.status(400).json({ error: 'تاییدیه حذف گروهی ارسال نشده است.' });
+    }
+    const rawSubject = typeof body.subjectId === 'string' ? body.subjectId.trim() : 'all';
+    const isAllSubjects = !rawSubject || rawSubject === 'all';
+
+    if (!isAllSubjects) {
+      const { rows: subjCheck } = await query('SELECT id FROM subjects WHERE id = $1', [rawSubject]);
+      if (subjCheck.length === 0) {
+        return res.status(400).json({ error: 'کد درس انتخاب‌شده نامعتبر است.' });
+      }
+    }
+
+    const deletedCount = await withTransaction(async (client) => {
+      let count = 0;
+      if (isAllSubjects) {
+        const del = await client.query('DELETE FROM questions RETURNING id');
+        count = del.rows.length;
+        await client.query(`UPDATE lessons SET linked_question_ids = '[]'::jsonb WHERE jsonb_array_length(linked_question_ids) > 0`);
+      } else {
+        const del = await client.query('DELETE FROM questions WHERE subject_id = $1 RETURNING id', [rawSubject]);
+        count = del.rows.length;
+        if (count > 0) {
+          const deletedIds = del.rows.map((r) => r.id);
+          await client.query(`
+            UPDATE lessons
+            SET linked_question_ids = (
+              SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb)
+              FROM jsonb_array_elements_text(linked_question_ids) elem
+              WHERE NOT (elem = ANY($1::text[]))
+            )
+            WHERE jsonb_array_length(linked_question_ids) > 0
+          `, [deletedIds]);
+        }
+      }
+      await client.query(
+        `INSERT INTO app_meta (key, value) VALUES ('questions_seeded', 'true'::jsonb) ON CONFLICT (key) DO NOTHING`
+      );
+      return count;
+    });
+
+    res.json({
+      deletedCount,
+      scope: isAllSubjects ? 'all' : rawSubject,
+      message: deletedCount > 0
+        ? `${deletedCount} سوال با موفقیت حذف شد.`
+        : 'سوالی برای حذف وجود نداشت.'
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'خطا در حذف گروهی سوالات.' });
+  }
+});
+
 app.delete('/api/admin/questions/:id', requireAdmin, async (req, res) => {
   try {
     const deleted = await withTransaction(async (client) => {
@@ -1846,6 +2959,9 @@ app.delete('/api/admin/questions/:id', requireAdmin, async (req, res) => {
         )
         WHERE linked_question_ids ? $1
       `, [req.params.id]);
+      await client.query(
+        `INSERT INTO app_meta (key, value) VALUES ('questions_seeded', 'true'::jsonb) ON CONFLICT (key) DO NOTHING`
+      );
       return true;
     });
     if (!deleted) return res.status(404).json({ error: 'سوال یافت نشد.' });
@@ -1855,7 +2971,7 @@ app.delete('/api/admin/questions/:id', requireAdmin, async (req, res) => {
   }
 });
 
-// ورود گروهی تکه‌بندی‌شده (Chunked Bulk Import تا ۵۰۰ سوال در هر بسته با حذف خودکار تکرار)
+// ورود گروهی هوشمند و تکه‌بندی‌شده (تا ۵۰۰ سوال در هر بسته با نرمال‌سازی، حذف تکرار و جداسازی خطای هر ردیف)
 app.post('/api/admin/questions/bulk', requireAdmin, async (req, res) => {
   try {
     const items = req.body.questions;
@@ -1869,53 +2985,79 @@ app.post('/api/admin/questions/bulk', requireAdmin, async (req, res) => {
     const subjRes = await query('SELECT id FROM subjects');
     const validSubjects = new Set(subjRes.rows.map(s => s.id));
 
+    const indexBase = req.body.indexBase === '0' || req.body.indexBase === '1' ? req.body.indexBase : 'auto';
+    const fallbackSubjectId = typeof req.body.fallbackSubjectId === 'string' ? req.body.fallbackSubjectId.trim() : '';
+
+    const analysis = analyzeQuestionsBatch(items, {
+      validSubjectIds: validSubjects,
+      fallbackSubjectId,
+      indexBase
+    });
+
     let added = 0;
-    let skippedDuplicates = 0;
-    let invalidCount = 0;
+    let skippedDuplicates = analysis.summary.duplicatesInFile;
+    let invalidCount = analysis.summary.invalid;
+    const autoFixedCount = analysis.summary.autoFixed;
+    const rowErrors = [];
     const errors = [];
 
-    await withTransaction(async (client) => {
-      for (let i = 0; i < items.length; i++) {
-        const q = items[i];
-        const subjectId = String(q?.subjectId || '').trim();
-        const stem = String(q?.stem || '').trim();
-        const options = Array.isArray(q?.options) ? q.options.map(x => String(x || '').trim()) : [];
-        const correctIndex = Number(q?.correctIndex);
-
-        if (!validSubjects.has(subjectId) || stem.length < 5 || options.length !== 4 || options.some(o => !o) || !Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex > 3) {
-          invalidCount++;
-          if (errors.length < 10) {
-            errors.push(`ردیف ${i + 1}: درس نامعتبر (${subjectId}) یا گزینه/کلید ناقص`);
-          }
-          continue;
-        }
-
-        const stemHash = computeStemHash(subjectId, stem);
-        const id = 'q-' + crypto.randomBytes(5).toString('hex');
-        const difficulty = ['easy', 'medium', 'hard'].includes(q.difficulty) ? q.difficulty : 'medium';
-
-        const ins = await client.query(`
-          INSERT INTO questions (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published')
-          ON CONFLICT (stem_hash) DO NOTHING
-          RETURNING id
-        `, [
-          id, subjectId, String(q.subtopic || 'عمومی').trim(), String(q.year || 'تالیفی دوره ۵۴').trim(),
-          difficulty, Boolean(q.isVip), Boolean(q.cycle54Tag), String(q.reference || 'رفرنس دوره ۵۴').trim(),
-          stem, stemHash, JSON.stringify(options), correctIndex,
-          String(q.explanation || '').trim(), String(q.trapNote || '').trim(), sanitizeImageUrl(q.imageUrl)
-        ]);
-
-        if (ins.rows.length > 0) added++;
-        else skippedDuplicates++;
+    const pushRowError = (rowNumber, reason, stemPreview) => {
+      if (rowErrors.length < 100) {
+        rowErrors.push({ rowNumber, reason, stemPreview: String(stemPreview || '').slice(0, 72) });
       }
-    });
+      if (errors.length < 50) {
+        errors.push(`ردیف ${rowNumber}: ${reason}`);
+      }
+    };
+
+    for (const r of analysis.rows) {
+      if (r.status === 'invalid') {
+        pushRowError(r.rowNumber, r.errors.join(' | '), r.normalized?.stem || r.raw?.stem || r.raw?.question || '');
+      }
+    }
+
+    if (analysis.validQuestions.length > 0) {
+      await withTransaction(async (client) => {
+        for (let i = 0; i < analysis.validQuestions.length; i++) {
+          const entry = analysis.validQuestions[i];
+          const q = entry.question;
+          const spName = `sp_bulk_q_${i}`;
+          try {
+            await client.query(`SAVEPOINT ${spName}`);
+            const stemHash = computeStemHash(q.subjectId, q.stem);
+            const id = 'q-' + crypto.randomBytes(6).toString('hex');
+
+            const ins = await client.query(`
+              INSERT INTO questions (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status)
+              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published')
+              ON CONFLICT (stem_hash) DO NOTHING
+              RETURNING id
+            `, [
+              id, q.subjectId, q.subtopic || 'عمومی', q.year || 'تالیفی دوره ۵۴',
+              q.difficulty, Boolean(q.isVip), Boolean(q.cycle54Tag), q.reference || 'رفرنس دوره ۵۴',
+              q.stem, stemHash, JSON.stringify(q.options), q.correctIndex,
+              q.explanation || '', q.trapNote || '', sanitizeImageUrl(q.imageUrl)
+            ]);
+            await client.query(`RELEASE SAVEPOINT ${spName}`);
+
+            if (ins.rows.length > 0) added++;
+            else skippedDuplicates++;
+          } catch (rowErr) {
+            try { await client.query(`ROLLBACK TO SAVEPOINT ${spName}`); } catch {}
+            invalidCount++;
+            pushRowError(entry.rowNumber, `خطای ثبت در دیتابیس (${rowErr.code || 'DB'})`, q.stem);
+          }
+        }
+      });
+    }
 
     res.json({
       added,
       skippedDuplicates,
       invalidCount,
+      autoFixedCount,
       errors,
+      rowErrors,
       message: `${added} سوال اضافه شد (${skippedDuplicates} تکراری رد شد، ${invalidCount} نامعتبر).`
     });
   } catch (err) {
@@ -2145,6 +3287,60 @@ app.patch('/api/admin/meta', requireAdmin, async (req, res) => {
   }
 });
 
+// تنظیمات ورود و اتصال API هوش مصنوعی (ویژه ادمین — بدون ذخیره یا نمایش کلید در مرورگر)
+app.get('/api/admin/ai-config', requireAdmin, async (req, res) => {
+  const cfg = await loadAiConfig();
+  res.json({ aiConfig: getAiRuntimeStatus(cfg), allowedAutoModels: ALLOWED_AUTO_MODELS });
+});
+
+app.patch('/api/admin/ai-config', requireAdmin, async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    if (body.customBaseUrl !== undefined && String(body.customBaseUrl).trim()) {
+      const check = validateSafeHttpsUrl(body.customBaseUrl);
+      if (!check.ok) {
+        return res.status(400).json({ error: check.error });
+      }
+    }
+    const existing = await loadAiConfig();
+    const nextCfg = sanitizeAiConfig({ ...existing, ...body });
+    await query(
+      `INSERT INTO app_meta (key, value, updated_at) VALUES ('ai_config', $1::jsonb, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [JSON.stringify(nextCfg)]
+    );
+    res.json({
+      aiConfig: getAiRuntimeStatus(nextCfg),
+      message: nextCfg.mode === 'manual'
+        ? 'تنظیمات API دستی ادمین ذخیره شد.'
+        : 'تنظیمات API خودکار برنامه ذخیره شد.'
+    });
+  } catch {
+    res.status(500).json({ error: 'خطا در ذخیره تنظیمات API هوش مصنوعی.' });
+  }
+});
+
+app.post('/api/admin/ai-config/test', aiLimiter, requireAdmin, async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    if (body.customBaseUrl !== undefined && String(body.customBaseUrl).trim()) {
+      const check = validateSafeHttpsUrl(body.customBaseUrl);
+      if (!check.ok) {
+        return res.status(400).json({ error: check.error });
+      }
+    }
+    const existing = await loadAiConfig();
+    const candidateCfg = sanitizeAiConfig({ ...existing, ...body });
+    const result = await testAiConnection(candidateCfg);
+    res.json({
+      ...result,
+      message: `اتصال به سرویس هوش مصنوعی (${result.mode === 'manual' ? 'API دستی' : 'API خودکار برنامه'} · ${result.model}) با موفقیت تایید شد (${result.latencyMs}ms).`
+    });
+  } catch (err) {
+    res.status(err.status || 502).json({ ok: false, error: err.message || 'تست اتصال ناموفق بود.' });
+  }
+});
+
 // Fallback SPA
 app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
@@ -2154,8 +3350,8 @@ app.get('*', (req, res) => {
 async function start() {
   try {
     await initDatabase();
-    app.listen(PORT, () => {
-      console.log(`🚀 ResiPro PWA v2.0 (PostgreSQL) running on http://localhost:${PORT} (Payment: ${PAYMENT_MODE})`);
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`🚀 ResiPro PWA v2.0 running on http://0.0.0.0:${PORT} (Payment: ${PAYMENT_MODE})`);
     });
   } catch (err) {
     console.error('❌ Failed to start server (PostgreSQL init failed):', err);

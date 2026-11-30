@@ -108,10 +108,13 @@ CREATE TABLE IF NOT EXISTS user_question_progress (
   question_id TEXT NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
   selected_index SMALLINT,
   is_correct BOOLEAN,
+  is_blank BOOLEAN NOT NULL DEFAULT FALSE,
   time_spent_sec INT NOT NULL DEFAULT 0,
   answered_at TIMESTAMPTZ,
   is_bookmarked BOOLEAN NOT NULL DEFAULT FALSE,
   is_doubtful BOOLEAN NOT NULL DEFAULT FALSE,
+  personal_note TEXT NOT NULL DEFAULT '',
+  explanation_highlights JSONB NOT NULL DEFAULT '[]'::jsonb,
   fsrs_box SMALLINT NOT NULL DEFAULT 0,
   fsrs_reps INT NOT NULL DEFAULT 0,
   fsrs_lapses INT NOT NULL DEFAULT 0,
@@ -120,8 +123,38 @@ CREATE TABLE IF NOT EXISTS user_question_progress (
   xp_awarded BOOLEAN NOT NULL DEFAULT FALSE,
   PRIMARY KEY (user_id, question_id)
 );
+ALTER TABLE user_question_progress ADD COLUMN IF NOT EXISTS is_blank BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE user_question_progress ADD COLUMN IF NOT EXISTS personal_note TEXT NOT NULL DEFAULT '';
+ALTER TABLE user_question_progress ADD COLUMN IF NOT EXISTS explanation_highlights JSONB NOT NULL DEFAULT '[]'::jsonb;
 CREATE INDEX IF NOT EXISTS idx_uqp_user_review ON user_question_progress(user_id, next_review_at);
 CREATE INDEX IF NOT EXISTS idx_uqp_user_flags ON user_question_progress(user_id, is_correct, is_doubtful, is_bookmarked);
+
+CREATE TABLE IF NOT EXISTS user_daily_activity (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  activity_date TEXT NOT NULL,
+  subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+  tests_count INT NOT NULL DEFAULT 0,
+  correct_count INT NOT NULL DEFAULT 0,
+  wrong_count INT NOT NULL DEFAULT 0,
+  blank_count INT NOT NULL DEFAULT 0,
+  study_seconds INT NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, activity_date, subject_id)
+);
+CREATE INDEX IF NOT EXISTS idx_uda_user_date ON user_daily_activity(user_id, activity_date DESC);
+
+CREATE TABLE IF NOT EXISTS user_stage_attempts (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  track TEXT NOT NULL CHECK (track IN ('residency', 'preintern')),
+  stage_number INT NOT NULL,
+  score600 INT NOT NULL DEFAULT 0,
+  pct INT NOT NULL DEFAULT 0,
+  correct_count INT NOT NULL DEFAULT 0,
+  wrong_count INT NOT NULL DEFAULT 0,
+  blank_count INT NOT NULL DEFAULT 0,
+  completed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_usa_user_track ON user_stage_attempts(user_id, track, stage_number);
 
 CREATE TABLE IF NOT EXISTS user_lesson_highlights (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -169,6 +202,40 @@ CREATE TABLE IF NOT EXISTS payments (
 );
 CREATE INDEX IF NOT EXISTS idx_payments_created ON payments(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id);
+
+CREATE TABLE IF NOT EXISTS user_ai_usage (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  usage_date TEXT NOT NULL,
+  generations_count INT NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, usage_date)
+);
+
+CREATE TABLE IF NOT EXISTS study_capsules (
+  id TEXT PRIMARY KEY,
+  concept_id TEXT UNIQUE NOT NULL,
+  subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+  micro_topic TEXT NOT NULL DEFAULT 'عمومی',
+  title TEXT NOT NULL,
+  reference TEXT DEFAULT '',
+  cycle54_chapter TEXT DEFAULT '',
+  duration_min INT NOT NULL DEFAULT 4,
+  summary TEXT DEFAULT '',
+  initial_test TEXT,
+  gold_standard TEXT,
+  first_line_therapy TEXT,
+  contraindications JSONB NOT NULL DEFAULT '[]'::jsonb,
+  iran_guideline_notes TEXT,
+  key_table JSONB,
+  takeaways JSONB NOT NULL DEFAULT '[]'::jsonb,
+  clinical_traps JSONB NOT NULL DEFAULT '[]'::jsonb,
+  linked_question_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+  raw_capsule_json JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_study_capsules_subject ON study_capsules(subject_id);
+CREATE INDEX IF NOT EXISTS idx_study_capsules_concept ON study_capsules(concept_id);
 `;
 
 function getTehranDateString() {
@@ -228,9 +295,10 @@ async function initDatabase() {
       }
     }
 
-    // 5. Initial Questions (only if table is empty)
+    // 5. Initial Questions (only on first bootstrap; never re-seed after admin intentionally empties bank)
+    const { rows: seedFlagRows } = await client.query(`SELECT value FROM app_meta WHERE key = 'questions_seeded'`);
     const { rows: qCountRows } = await client.query('SELECT COUNT(*)::int AS cnt FROM questions');
-    if (qCountRows[0].cnt === 0) {
+    if (seedFlagRows.length === 0 && qCountRows[0].cnt === 0) {
       for (const q of QUESTIONS) {
         const stemHash = computeStemHash(q.subjectId, q.stem);
         await client.query(
@@ -244,6 +312,13 @@ async function initDatabase() {
           ]
         );
       }
+      await client.query(
+        `INSERT INTO app_meta (key, value) VALUES ('questions_seeded', 'true'::jsonb) ON CONFLICT (key) DO NOTHING`
+      );
+    } else if (seedFlagRows.length === 0 && qCountRows[0].cnt > 0) {
+      await client.query(
+        `INSERT INTO app_meta (key, value) VALUES ('questions_seeded', 'true'::jsonb) ON CONFLICT (key) DO NOTHING`
+      );
     }
 
     // 6. Seed Default Admin (if no admin exists yet)

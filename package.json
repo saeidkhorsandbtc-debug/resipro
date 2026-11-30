@@ -8,9 +8,13 @@
   },
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node server.js",
+    "build": "node --check server.js && node --check db/pool.js && node --check db/schema.js && node --check data/seed.js && node --check data/features-seed.js && node --check lib/analytics-engine.js && node --check lib/ai-question-engine.js && node --check public/question-importer.js",
+    "lint": "node --check server.js && node --check db/pool.js && node --check db/schema.js && node --check data/seed.js && node --check data/features-seed.js && node --check lib/analytics-engine.js && node --check lib/ai-question-engine.js && node --check public/question-importer.js && node --check public/icons.js && node --check public/app.js && node --check public/features.js"
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "@google/genai": "^3.6.1",
     "bcryptjs": "^2.4.3",
     "compression": "^1.7.4",
     "cors": "^2.8.5",
