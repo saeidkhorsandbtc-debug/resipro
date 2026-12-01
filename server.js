@@ -809,6 +809,8 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
     const questionId = req.body.questionId ? String(req.body.questionId) : null;
     const questionIds = Array.isArray(req.body.questionIds) ? req.body.questionIds.slice(0, 200) : null;
     const onlyUnsolved = Boolean(req.body.onlyUnsolved);
+    const search = typeof req.body.search === 'string' ? req.body.search.trim().slice(0, 120) : '';
+    const statusFilter = typeof req.body.statusFilter === 'string' ? req.body.statusFilter.trim() : 'all';
     const maxAllowed = mode === 'exam' ? 200 : 100;
     const requestedCount = Math.min(maxAllowed, Math.max(1, parseInt(req.body.count, 10) || (source === 'national' ? 200 : 20)));
     const userId = req.user?.id || '__guest__';
@@ -1060,8 +1062,16 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       if (source === 'cycle54') {
         conds.push(`q.cycle54_tag = TRUE`);
       }
-      if (onlyUnsolved && req.user) {
-        conds.push(`p.answered_at IS NULL`);
+      if (search) {
+        conds.push(`(q.stem ILIKE $${idx} OR q.subtopic ILIKE $${idx} OR q.reference ILIKE $${idx} OR q.year ILIKE $${idx})`);
+        params.push(`%${search}%`);
+        idx++;
+      }
+      if (req.user) {
+        if (statusFilter === 'unsolved' || onlyUnsolved) conds.push(`p.answered_at IS NULL`);
+        else if (statusFilter === 'wrong') conds.push(`p.is_correct = FALSE`);
+        else if (statusFilter === 'bookmarked') conds.push(`p.is_bookmarked = TRUE`);
+        else if (statusFilter === 'doubtful') conds.push(`p.is_doubtful = TRUE`);
       }
       const idRes = await query(`
         SELECT q.id, (CASE WHEN p.answered_at IS NULL THEN 0 ELSE 1 END) AS is_solved
@@ -3089,8 +3099,11 @@ app.put('/api/admin/questions/:id', requireAdmin, async (req, res) => {
       : old.options;
     const correctIndex = q.correctIndex !== undefined ? Number(q.correctIndex) : Number(old.correct_index);
 
-    if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex > 3 || options.some(o => !o)) {
-      return res.status(400).json({ error: 'گزینه‌ها یا شماره پاسخ صحیح نامعتبر است.' });
+    if (!subjectId || stem.length < 5 || !Array.isArray(options) || options.length !== 4 || options.some(o => !o)) {
+      return res.status(400).json({ error: 'شناسه درس، متن سوال (حداقل ۵ کاراکتر) و ۴ گزینه غیرخالی الزامی است.' });
+    }
+    if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex > 3) {
+      return res.status(400).json({ error: 'شماره گزینه صحیح نامعتبر است.' });
     }
 
     const stemHash = computeStemHash(subjectId, stem);
@@ -3117,6 +3130,7 @@ app.put('/api/admin/questions/:id', requireAdmin, async (req, res) => {
     res.json({ question: rows[0], message: 'سوال با موفقیت ویرایش شد.' });
   } catch (err) {
     if (err.code === '23505') return res.status(409).json({ error: 'متن ویرایش‌شده با یک سوال دیگر در همین درس تکراری است.' });
+    if (err.code === '23503') return res.status(400).json({ error: 'شناسه درس انتخاب‌شده نامعتبر است.' });
     res.status(500).json({ error: 'خطا در ویرایش سوال.' });
   }
 });
@@ -3401,25 +3415,46 @@ app.put('/api/admin/lessons/:id', requireAdmin, async (req, res) => {
     const cur = await query('SELECT * FROM lessons WHERE id = $1', [req.params.id]);
     const old = cur.rows[0];
     if (!old) return res.status(404).json({ error: 'درسنامه یافت نشد.' });
-    const l = req.body;
+    const l = req.body || {};
+    const subjectId = String(l.subjectId ?? old.subject_id).trim();
+    const title = String(l.title ?? old.title).trim();
+    if (!subjectId || !title) {
+      return res.status(400).json({ error: 'انتخاب درس و عنوان درسنامه الزامی است.' });
+    }
+    const parsedRead = l.readMinutes !== undefined && l.readMinutes !== '' ? Number(l.readMinutes) : Number(old.read_minutes);
+    const readMinutes = Number.isFinite(parsedRead) && parsedRead >= 1 ? Math.min(180, Math.round(parsedRead)) : old.read_minutes;
     const pearls = Array.isArray(l.pearls) ? l.pearls.filter(Boolean) : old.pearls;
+
+    let ddxTableJson = old.ddx_table ? JSON.stringify(old.ddx_table) : null;
+    if (l.ddxTable !== undefined) {
+      if (l.ddxTable && Array.isArray(l.ddxTable.headers) && l.ddxTable.headers.length > 0 && Array.isArray(l.ddxTable.rows)) {
+        ddxTableJson = JSON.stringify({
+          headers: l.ddxTable.headers.map(h => String(h || '').trim()),
+          rows: l.ddxTable.rows.filter(Array.isArray).map(r => r.map(c => String(c ?? '').trim()))
+        });
+      } else {
+        ddxTableJson = null;
+      }
+    }
 
     const { rows } = await query(`
       UPDATE lessons SET
         subject_id=$1, subtopic=$2, title=$3, read_minutes=$4, cycle54_update=$5, is_vip=$6,
-        reference=$7, summary=$8, first_step=$9, best_treatment=$10, pearls=$11::jsonb, trap=$12, updated_at=NOW()
-      WHERE id=$13 RETURNING *
+        reference=$7, summary=$8, first_step=$9, best_treatment=$10, pearls=$11::jsonb, trap=$12,
+        ddx_table=$13::jsonb, updated_at=NOW()
+      WHERE id=$14 RETURNING *
     `, [
-      String(l.subjectId || old.subject_id).trim(), String(l.subtopic ?? old.subtopic).trim(),
-      String(l.title ?? old.title).trim(), Number(l.readMinutes) || old.read_minutes,
+      subjectId, String(l.subtopic ?? old.subtopic).trim(),
+      title, readMinutes,
       typeof l.cycle54Update === 'boolean' ? l.cycle54Update : old.cycle54_update,
       typeof l.isVip === 'boolean' ? l.isVip : old.is_vip,
       String(l.reference ?? old.reference).trim(), String(l.summary ?? old.summary).trim(),
       String(l.firstStep ?? old.first_step).trim(), String(l.bestTreatment ?? old.best_treatment).trim(),
-      JSON.stringify(pearls), String(l.trap ?? old.trap).trim(), req.params.id
+      JSON.stringify(pearls), String(l.trap ?? old.trap).trim(), ddxTableJson, req.params.id
     ]);
     res.json({ lesson: rows[0], message: 'درسنامه ویرایش شد.' });
-  } catch {
+  } catch (err) {
+    if (err.code === '23503') return res.status(400).json({ error: 'شناسه درس انتخاب‌شده نامعتبر است.' });
     res.status(500).json({ error: 'خطا در ویرایش درسنامه.' });
   }
 });

@@ -2,6 +2,32 @@
    رزیدنت‌پرو ۵۴ — نسخه ۲.۰ (PostgreSQL + آماده ۵۰۰۰+ سوال + موتور آزمون امن)
    ===================================================================== */
 
+function defaultGuestProgress() {
+  return { answers: {}, bookmarks: [], doubtful: [], highlights: {}, fsrs: {}, notes: {}, expHighlights: {} };
+}
+
+function loadGuestProgress() {
+  try {
+    const raw = localStorage.getItem('resipro_guest_progress');
+    if (!raw) return defaultGuestProgress();
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return defaultGuestProgress();
+    const def = defaultGuestProgress();
+    return {
+      answers: parsed.answers && typeof parsed.answers === 'object' ? parsed.answers : def.answers,
+      bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : def.bookmarks,
+      doubtful: Array.isArray(parsed.doubtful) ? parsed.doubtful : def.doubtful,
+      highlights: parsed.highlights && typeof parsed.highlights === 'object' ? parsed.highlights : def.highlights,
+      fsrs: parsed.fsrs && typeof parsed.fsrs === 'object' ? parsed.fsrs : def.fsrs,
+      notes: parsed.notes && typeof parsed.notes === 'object' ? parsed.notes : def.notes,
+      expHighlights: parsed.expHighlights && typeof parsed.expHighlights === 'object' ? parsed.expHighlights : def.expHighlights
+    };
+  } catch {
+    localStorage.removeItem('resipro_guest_progress');
+    return defaultGuestProgress();
+  }
+}
+
 const state = {
   token: localStorage.getItem('resipro_token') || null,
   theme: localStorage.getItem('resipro_theme_v3') || 'light',
@@ -48,7 +74,7 @@ const state = {
   adminU: { page: 1, limit: 20, search: '', items: [], pagination: { page: 1, total: 0, totalPages: 1 } },
   adminLessons: [],
   // پیشرفت محلی مهمان
-  guestProgress: JSON.parse(localStorage.getItem('resipro_guest_progress') || '{"answers":{},"bookmarks":[],"doubtful":[],"highlights":{},"fsrs":{},"notes":{},"expHighlights":{}}')
+  guestProgress: loadGuestProgress()
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -71,8 +97,19 @@ function saveGuestProgress() {
 }
 
 function clearGuestProgress() {
-  state.guestProgress = { answers: {}, bookmarks: [], doubtful: [], highlights: {}, fsrs: {}, notes: {}, expHighlights: {} };
+  state.guestProgress = defaultGuestProgress();
   localStorage.removeItem('resipro_guest_progress');
+}
+
+function resetSessionState() {
+  state.userStats = null;
+  state.activeLessonData = null;
+  state.activeLessonHighlights = [];
+  state.adminOverview = null;
+  state.adminQ.items = [];
+  state.adminU.items = [];
+  state.adminLessons = [];
+  if (typeof resetClientFeatureStates === 'function') resetClientFeatureStates();
 }
 
 // ================= IndexedDB کش آفلاین درسنامه‌ها =================
@@ -1295,6 +1332,8 @@ function renderQuizHub() {
       mode: 'study',
       source: qh.cycle54 ? 'cycle54' : 'subject',
       subjectId: qh.subjectId,
+      search: (qh.search || '').trim(),
+      statusFilter: qh.statusFilter,
       onlyUnsolved: qh.statusFilter === 'unsolved',
       count: 20,
       title: qh.subjectId === 'all' ? 'تمرین بانک سوالات' : `تمرین ${state.subjects.find(s => s.id === qh.subjectId)?.name || ''}`
@@ -1408,14 +1447,17 @@ async function launchQuizFromServer(payload) {
 
     state.quizTimerInterval = setInterval(() => {
       if (!state.quiz || state.quiz.finished) return clearInterval(state.quizTimerInterval);
-      state.quiz.elapsedSec++;
+      state.quiz.elapsedSec = Math.max(0, Math.floor((Date.now() - state.quiz.startedAt) / 1000));
       const timerEl = $('#quizTimerText');
       if (timerEl) {
         const sec = state.quiz.mode === 'exam'
           ? Math.max(0, state.quiz.totalDurationSec - state.quiz.elapsedSec)
           : state.quiz.elapsedSec;
         timerEl.textContent = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
-        if (state.quiz.mode === 'exam' && sec <= 0) finishQuizSession();
+        if (state.quiz.mode === 'exam' && sec <= 0) {
+          clearInterval(state.quizTimerInterval);
+          finishQuizSession();
+        }
       }
     }, 1000);
   } catch (err) {
@@ -1721,8 +1763,21 @@ async function finishQuizSession() {
       qz.examSummary = res.summary;
       for (const item of res.review || []) {
         qz.solutions[item.id] = item;
-        if (!state.user && item.selectedIndex !== null) {
-          state.guestProgress.answers[item.id] = { selectedIndex: item.selectedIndex, isCorrect: item.isCorrect, answeredAt: new Date().toISOString() };
+        if (!state.user) {
+          if (!state.guestProgress.fsrs) state.guestProgress.fsrs = {};
+          if (item.selectedIndex !== null) {
+            state.guestProgress.answers[item.id] = { selectedIndex: item.selectedIndex, isCorrect: item.isCorrect, answeredAt: new Date().toISOString() };
+            state.guestProgress.fsrs[item.id] = {
+              box: item.isCorrect ? 2 : 1,
+              nextReviewAt: new Date(Date.now() + (item.isCorrect ? 3 : 0.5) * 86400000).toISOString()
+            };
+          } else {
+            state.guestProgress.fsrs[item.id] = {
+              box: 1,
+              nextReviewAt: new Date(Date.now() + 0.5 * 86400000).toISOString(),
+              isBlank: true
+            };
+          }
         }
       }
       if (!state.user) saveGuestProgress();
@@ -2000,7 +2055,7 @@ function renderProfile() {
   $('#profLogoutBtn')?.addEventListener('click', async () => {
     state.token = null;
     state.user = null;
-    state.userStats = null;
+    resetSessionState();
     localStorage.removeItem('resipro_token');
     await idbHelper.clearAll();
     showToast('از حساب کاربری خارج شدید.');
@@ -2077,6 +2132,7 @@ function openAuthSheet(mode = 'login') {
         body: JSON.stringify(payload)
       });
       state.token = res.token;
+      resetSessionState();
       localStorage.setItem('resipro_token', res.token);
       closeSheet();
       showToast(res.message, 'success');
@@ -2109,6 +2165,7 @@ function openAdminUnlockSheet() {
     try {
       const res = await api('/api/auth/unlock-admin', { method: 'POST', body: JSON.stringify({ code }) });
       state.token = res.token;
+      resetSessionState();
       localStorage.setItem('resipro_token', res.token);
       closeSheet();
       launchConfetti();
@@ -2760,9 +2817,13 @@ async function loadAdminUsersPage() {
 
     $$('[data-grant-vip]', area).forEach(btn => btn.addEventListener('click', async () => {
       const days = Number(btn.dataset.days);
-      await api(`/api/admin/users/${btn.dataset.grantVip}`, { method: 'PATCH', body: JSON.stringify({ grantVipDays: days }) });
-      showToast(days > 0 ? `${faNum(days)} روز VIP شارژ شد.` : 'اشتراک VIP لغو شد.', 'success');
-      loadAdminUsersPage();
+      try {
+        await api(`/api/admin/users/${btn.dataset.grantVip}`, { method: 'PATCH', body: JSON.stringify({ grantVipDays: days }) });
+        showToast(days > 0 ? `${faNum(days)} روز VIP شارژ شد.` : 'اشتراک VIP لغو شد.', 'success');
+        loadAdminUsersPage();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
     }));
     $$('[data-toggle-role]', area).forEach(btn => btn.addEventListener('click', async () => {
       try {
@@ -3071,6 +3132,11 @@ function openQuestionFormSheet(existingQ) {
   $('#qForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const stem = String(fd.get('stem') || '').trim();
+    const options = [fd.get('opt0'), fd.get('opt1'), fd.get('opt2'), fd.get('opt3')].map(o => String(o || '').trim());
+    if (stem.length < 5 || options.some(o => !o)) {
+      return showToast('متن سوال باید حداقل ۵ کاراکتر و هر ۴ گزینه غیرخالی باشند.', 'error');
+    }
     const body = {
       subjectId: fd.get('subjectId'),
       difficulty: fd.get('difficulty'),
@@ -3078,8 +3144,8 @@ function openQuestionFormSheet(existingQ) {
       year: fd.get('year'),
       reference: fd.get('reference'),
       imageUrl: fd.get('imageUrl'),
-      stem: fd.get('stem'),
-      options: [fd.get('opt0'), fd.get('opt1'), fd.get('opt2'), fd.get('opt3')],
+      stem,
+      options,
       correctIndex: Number(fd.get('correctIndex')),
       explanation: fd.get('explanation'),
       trapNote: fd.get('trapNote'),
@@ -3633,6 +3699,7 @@ function openBulkImportSheet() {
     let totalDup = bulkState.analysis.summary.duplicatesInFile;
     let totalInvalid = bulkState.analysis.summary.invalid;
     let chunkFailures = 0;
+    let chunkStartOffset = 0;
     const serverErrors = [];
 
     for (let c = 0; c < chunks.length; c++) {
@@ -3651,7 +3718,11 @@ function openBulkImportSheet() {
         totalDup += res.skippedDuplicates || 0;
         totalInvalid += res.invalidCount || 0;
         if (Array.isArray(res.rowErrors) && res.rowErrors.length) {
-          res.rowErrors.forEach(re => serverErrors.push(`بسته ${c + 1} · ردیف ${re.rowNumber}: ${re.reason}`));
+          res.rowErrors.forEach(re => {
+            const validIdx = chunkStartOffset + Math.max(0, Number(re.rowNumber) - 1);
+            const originalRow = bulkState.analysis.validQuestions[validIdx]?.rowNumber || re.rowNumber;
+            serverErrors.push(`بسته ${c + 1} · ردیف ${originalRow}: ${re.reason}`);
+          });
         } else if (Array.isArray(res.errors) && res.errors.length) {
           res.errors.forEach(eMsg => serverErrors.push(`بسته ${c + 1}: ${eMsg}`));
         }
@@ -3659,6 +3730,7 @@ function openBulkImportSheet() {
         chunkFailures++;
         serverErrors.push(`خطای ارسال بسته ${c + 1}: ${err.message}`);
       }
+      chunkStartOffset += slice.length;
       const pct = Math.round(((c + 1) / chunks.length) * 100);
       $('#bulkProgPct').textContent = `${pct}%`;
       $('#bulkProgFill').style.width = `${pct}%`;
@@ -3689,7 +3761,7 @@ function openBulkImportSheet() {
 
 function openLessonFormSheet(existingL) {
   const isEdit = Boolean(existingL);
-  const l = existingL || { subjectId: state.subjects[0]?.id || 'internal', title: '', subtopic: '', reference: 'هریسون ۲۲', summary: '', firstStep: '', bestTreatment: '', pearls: [], trap: '', isVip: false, cycle54Update: true };
+  const l = existingL || { subjectId: state.subjects[0]?.id || 'internal', title: '', subtopic: '', readMinutes: 5, reference: 'هریسون ۲۲', summary: '', firstStep: '', bestTreatment: '', pearls: [], trap: '', ddxTable: null, isVip: false, cycle54Update: true };
 
   openSheet(isEdit ? 'ویرایش درسنامه بالینی' : 'انتشار درسنامه بالینی جدید', `
     <form id="lForm">
@@ -3700,15 +3772,17 @@ function openLessonFormSheet(existingL) {
         </select>
       </div>
       <div class="form-group"><label class="form-label">عنوان درسنامه</label><input class="form-input" name="title" value="${esc(l.title)}" required /></div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <div style="display:grid;grid-template-columns:1fr 1fr 110px;gap:8px;">
         <div class="form-group"><label class="form-label">زیرمبحث</label><input class="form-input" name="subtopic" value="${esc(l.subtopic)}" required /></div>
         <div class="form-group"><label class="form-label">رفرنس دوره ۵۴</label><input class="form-input" name="reference" value="${esc(l.reference)}" /></div>
+        <div class="form-group"><label class="form-label">زمان (دقیقه)</label><input class="form-input" type="number" min="1" max="180" name="readMinutes" value="${esc(String(l.readMinutes || 5))}" /></div>
       </div>
       <div class="form-group"><label class="form-label">خلاصه کوتاه</label><input class="form-input" name="summary" value="${esc(l.summary)}" /></div>
       <div class="form-group"><label class="form-label">اولین اقدام تشخیصی</label><textarea class="form-textarea" name="firstStep">${esc(l.firstStep || '')}</textarea></div>
       <div class="form-group"><label class="form-label">بهترین درمان</label><textarea class="form-textarea" name="bestTreatment">${esc(l.bestTreatment || '')}</textarea></div>
       <div class="form-group"><label class="form-label">نکات طلایی (هر خط یک نکته)</label><textarea class="form-textarea" name="pearlsText">${esc((l.pearls || []).join('\n'))}</textarea></div>
       <div class="form-group"><label class="form-label">تله طراح سوال</label><input class="form-input" name="trap" value="${esc(l.trap || '')}" /></div>
+      <div class="form-group"><label class="form-label">جدول تشخیص افتراقی DDx (اختیاری - JSON با headers و rows)</label><textarea class="form-textarea" name="ddxTableJson" dir="ltr" placeholder='{"headers":["تشخیص","شاخص"],"rows":[["...","..."]]}'>${esc(l.ddxTable ? JSON.stringify(l.ddxTable) : '')}</textarea></div>
       <div style="display:flex;gap:14px;margin-bottom:14px;font-size:0.8rem;">
         <label><input type="checkbox" name="isVip" ${l.isVip ? 'checked' : ''} /> مخصوص VIP</label>
         <label><input type="checkbox" name="cycle54Update" ${l.cycle54Update ? 'checked' : ''} /> آپدیت جدید دوره ۵۴</label>
@@ -3720,12 +3794,26 @@ function openLessonFormSheet(existingL) {
   $('#lForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    let ddxTable = null;
+    const rawDdx = String(fd.get('ddxTableJson') || '').trim();
+    if (rawDdx) {
+      try {
+        const parsed = JSON.parse(rawDdx);
+        if (!parsed || !Array.isArray(parsed.headers) || parsed.headers.length === 0 || !Array.isArray(parsed.rows)) {
+          return showToast('ساختار جدول DDx باید شامل headers (آرایه غیرخالی) و rows باشد.', 'error');
+        }
+        ddxTable = parsed;
+      } catch {
+        return showToast('فرمت JSON جدول DDx نامعتبر است.', 'error');
+      }
+    }
+    const readMinutes = Math.min(180, Math.max(1, Number(fd.get('readMinutes')) || 5));
     const body = {
       subjectId: fd.get('subjectId'), title: fd.get('title'), subtopic: fd.get('subtopic'),
-      reference: fd.get('reference'), summary: fd.get('summary'), firstStep: fd.get('firstStep'),
+      readMinutes, reference: fd.get('reference'), summary: fd.get('summary'), firstStep: fd.get('firstStep'),
       bestTreatment: fd.get('bestTreatment'),
       pearls: String(fd.get('pearlsText') || '').split('\n').map(x => x.trim()).filter(Boolean),
-      trap: fd.get('trap'), isVip: fd.get('isVip') === 'on', cycle54Update: fd.get('cycle54Update') === 'on'
+      trap: fd.get('trap'), ddxTable, isVip: fd.get('isVip') === 'on', cycle54Update: fd.get('cycle54Update') === 'on'
     };
     try {
       const res = isEdit

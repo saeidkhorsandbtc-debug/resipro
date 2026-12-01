@@ -59,6 +59,31 @@ const featureState = {
   }
 };
 
+function resetClientFeatureStates() {
+  featureState.catalogLoaded = false;
+  featureState.activeMindmapId = null;
+  featureState.mmQuizAnswers = {};
+  featureState.activeCapsuleId = null;
+  featureState.capEmbeddedQ = null;
+  featureState.capEmbeddedAnswer = null;
+  featureState.reviewBoxes = null;
+  featureState.bookmarksItems = [];
+  featureState.dailyReport = null;
+  featureState.assistantReport = null;
+  if (typeof aiGenState !== 'undefined') {
+    aiGenState.loading = false;
+    aiGenState.status = null;
+    aiGenState.result = null;
+    aiGenState.answers = {};
+    aiGenState.selectedToSave = new Set();
+    aiGenState.saving = false;
+    aiGenState.capsuleLoading = false;
+    aiGenState.capsuleSaving = false;
+    aiGenState.capsuleResult = null;
+    aiGenState.lastSavedCapsuleId = null;
+  }
+}
+
 // ================= بارگذاری کاتالوگ امکانات =================
 async function loadFeaturesCatalog() {
   try {
@@ -849,7 +874,19 @@ async function renderCapsulesView() {
               <div style="font-size:0.78rem;font-weight:800;color:${eqSol.isCorrect ? 'var(--emerald-text)' : 'var(--rose-text)'};margin-bottom:5px;">
                 ${eqSol.isCorrect ? '✓ آفرین! تسلط کامل روی این کپسول' : `✕ پاسخ صحیح: گزینه ${letters[eqSol.correctIndex]}`}
               </div>
-              ${renderInteractiveExplanationHtml(eq.id, eqSol.explanation, eqSol.explanationHighlights)}
+              ${eqSol.locked ? `
+                <div style="padding:12px;border-radius:10px;background:var(--amber-soft);border:1px solid var(--amber-border);text-align:center;">
+                  <p style="font-size:0.8rem;line-height:1.7;margin-bottom:8px;color:var(--amber-text);">${esc(eqSol.explanation)}</p>
+                  <button type="button" class="btn btn-gold" id="capUnlockVipBtn" style="padding:7px 14px;min-height:38px;font-size:0.76rem;">باز کردن پاسخ تشریحی (VIP)</button>
+                </div>
+              ` : `
+                ${renderInteractiveExplanationHtml(eq.id, eqSol.explanation, eqSol.explanationHighlights)}
+                ${eqSol.trapNote ? `
+                  <div class="clinical-callout callout-trap" style="margin-top:8px;">
+                    <div class="callout-title" style="color:var(--rose-text);"><span class="material-symbols-rounded" style="font-size:17px;">warning</span>تله طراح سوال</div>
+                    <div class="callout-text">${esc(eqSol.trapNote)}</div>
+                  </div>` : ''}
+              `}
             </div>` : ''}
         </div>
       ` : ''}
@@ -879,27 +916,27 @@ async function renderCapsulesView() {
       openConfirmSheet({
         title: 'حذف کپسول درسی بالینی',
         message: `آیا از حذف کپسول «${cap.title}» (${cap.conceptId}) از پایگاه‌داده مطمئن هستید؟`,
-        confirmLabel: 'حذف کپسول',
+        confirmText: 'حذف کپسول',
         danger: true,
         onConfirm: async () => {
-          try {
-            const res = await api(`/api/admin/capsules/${encodeURIComponent(cap.id)}`, { method: 'DELETE' });
-            showToast(res.message || 'کپسول حذف شد.', 'success');
-            featureState.activeCapsuleId = null;
-            await loadFeaturesCatalog();
-            renderCapsulesView();
-          } catch (err) {
-            showToast(err.message || 'خطا در حذف کپسول.', 'error');
-          }
+          const res = await api(`/api/admin/capsules/${encodeURIComponent(cap.id)}`, { method: 'DELETE' });
+          showToast(res.message || 'کپسول حذف شد.', 'success');
+          featureState.activeCapsuleId = null;
+          await loadFeaturesCatalog();
+          renderCapsulesView();
         }
       });
     });
     if (eq && eqSol) {
-      const capExpBox = $('#capEmbeddedExpBox', el);
-      if (capExpBox) {
-        bindInteractiveExplanation(capExpBox, eq.id, (nextHl) => {
-          if (featureState.capEmbeddedAnswer) featureState.capEmbeddedAnswer.explanationHighlights = nextHl;
-        });
+      if (eqSol.locked) {
+        $('#capUnlockVipBtn', el)?.addEventListener('click', openVipStoreSheet);
+      } else {
+        const capExpBox = $('#capEmbeddedExpBox', el);
+        if (capExpBox) {
+          bindInteractiveExplanation(capExpBox, eq.id, (nextHl) => {
+            if (featureState.capEmbeddedAnswer) featureState.capEmbeddedAnswer.explanationHighlights = nextHl;
+          });
+        }
       }
     }
     $$('[data-cap-opt]', el).forEach(btn => btn.addEventListener('click', async () => {
@@ -1280,9 +1317,25 @@ async function renderSmartReviewView() {
   } else {
     // fallback مهمان
     const g = state.guestProgress || {};
-    const wrongIds = Object.entries(g.answers || {}).filter(([, v]) => !v.isCorrect).map(([id]) => id);
-    boxes.wrong = wrongIds.map(id => ({ id, subjectId: 'internal', subtopic: 'تمرین مهمان', year: 'دوره ۵۴', stemPreview: `سوال ${id}` }));
-    boxes.fsrs = [...boxes.wrong];
+    const toGuestItem = (id, label = 'تمرین مهمان') => ({
+      id, subjectId: 'internal', subtopic: label, year: 'دوره ۵۴', stemPreview: `سوال ${id}`
+    });
+    const wrongIds = Object.entries(g.answers || {}).filter(([, v]) => v && !v.isCorrect && !v.isBlank).map(([id]) => id);
+    const fsrsEntries = Object.entries(g.fsrs || {});
+    const blankIds = fsrsEntries.filter(([, v]) => v && v.isBlank).map(([id]) => id);
+    const nowMs = Date.now();
+    const dueFsrsIds = fsrsEntries
+      .filter(([, v]) => v && (!v.nextReviewAt || new Date(v.nextReviewAt).getTime() <= nowMs || Number(v.box || 1) <= 1))
+      .map(([id]) => id);
+    const doubtfulIds = Array.isArray(g.doubtful) ? g.doubtful : [];
+    const fsrsMergedIds = [...new Set([...dueFsrsIds, ...doubtfulIds, ...wrongIds])];
+
+    boxes.wrong = wrongIds.map(id => toGuestItem(id, 'پاسخ اشتباه مهمان'));
+    boxes.blank = blankIds.map(id => toGuestItem(id, 'تست سفید مهمان'));
+    boxes.fsrs = fsrsMergedIds.map(id => toGuestItem(
+      id,
+      doubtfulIds.includes(id) ? 'شک‌دار مهمان' : 'مرور FSRS مهمان'
+    ));
   }
   featureState.reviewBoxes = boxes;
 
