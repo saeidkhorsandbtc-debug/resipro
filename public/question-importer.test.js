@@ -162,3 +162,27 @@ test('analyzeQuestionsBatch maps internal subspecialties and extracts structured
   assert.equal(batch.validQuestions[1].question.correctIndex, 0);
 });
 
+test('analyzeQuestionsBatch matches CSV/JSON headers case-insensitively', () => {
+  const batch = importer.analyzeQuestionsBatch([
+    {
+      SUBJECTID: 'Surgery',
+      SUBTOPIC: 'تروما',
+      STEM: 'بیمار با ترومای نافذ شکم و ناپایداری همودینامیک مراجعه کرده است. اقدام فوری کدام است؟',
+      OPT0: 'لاپاراتومی اورژانس',
+      Opt1: 'سی‌تی اسکن با کنتراست',
+      opt2: 'تحت نظر گرفتن ۲۴ ساعته',
+      OPT3: 'سونوگرافی پیگیری',
+      Correct_Index: '1',
+      EXPLANATION: 'بیمار ناپایدار با ترومای نافذ شکم نیاز به لاپاراتومی فوری دارد.',
+      Trap_Note: 'هرگز بیمار ناپایدار را به CT نفرستید.'
+    }
+  ], { validSubjectIds: VALID_SUBJECTS, indexBase: '1' });
+
+  assert.equal(batch.summary.ready, 1);
+  assert.equal(batch.summary.invalid, 0);
+  const q = batch.validQuestions[0].question;
+  assert.equal(q.subjectId, 'surgery');
+  assert.equal(q.correctIndex, 0);
+  assert.equal(q.trapNote, 'هرگز بیمار ناپایدار را به CT نفرستید.');
+});
+
