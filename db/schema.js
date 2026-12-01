@@ -1,5 +1,5 @@
 const bcrypt = require('bcryptjs');
-const { withTransaction } = require('./pool');
+const { withTransaction, getDbMode } = require('./pool');
 const {
   computeStemHash,
   DEFAULT_META,
@@ -247,6 +247,21 @@ function getTehranDateString() {
 async function initDatabase() {
   await withTransaction(async (client) => {
     await client.query(SCHEMA_SQL);
+
+    // Optional pg_trgm GIN indexes for fast ILIKE search on real PostgreSQL
+    if (getDbMode() === 'postgres') {
+      try {
+        await client.query('SAVEPOINT sp_pg_trgm');
+        await client.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+        await client.query('CREATE INDEX IF NOT EXISTS idx_questions_stem_trgm ON questions USING gin (stem gin_trgm_ops)');
+        await client.query('CREATE INDEX IF NOT EXISTS idx_questions_subtopic_trgm ON questions USING gin (subtopic gin_trgm_ops)');
+        await client.query('CREATE INDEX IF NOT EXISTS idx_users_name_trgm ON users USING gin (name gin_trgm_ops)');
+        await client.query('CREATE INDEX IF NOT EXISTS idx_users_phone_trgm ON users USING gin (phone gin_trgm_ops)');
+        await client.query('RELEASE SAVEPOINT sp_pg_trgm');
+      } catch {
+        await client.query('ROLLBACK TO SAVEPOINT sp_pg_trgm').catch(() => {});
+      }
+    }
 
     // 1. Meta (idempotent)
     await client.query(

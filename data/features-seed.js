@@ -830,7 +830,7 @@ const CAPSULES = [
       'سولفات منیزیم داروی ضدتشنج است نه کاهنده اصلی فشار خون.',
       'اولین علامت مسمومیت با منیزیم از بین رفتن رفلکس‌های تاندونی عمقی (DTR) است.'
     ],
-    embeddedQuestionId: 'q-ob-1'
+    embeddedQuestionId: 'q-obgyn-1'
   },
   {
     id: 'cap-inf-meningitis',

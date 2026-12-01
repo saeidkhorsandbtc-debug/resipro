@@ -758,6 +758,47 @@ app.get('/api/questions', optionalAuth, async (req, res) => {
   }
 });
 
+function pickRandomItems(list, count) {
+  const arr = [...list];
+  const take = Math.min(Math.max(0, count), arr.length);
+  for (let i = 0; i < take; i++) {
+    const j = i + Math.floor(Math.random() * (arr.length - i));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr.slice(0, take);
+}
+
+function computeWeightedNationalQuotas(subjects, requestedCount) {
+  if (!subjects.length || requestedCount <= 0) return [];
+  const totalWeight = subjects.reduce((acc, s) => acc + Math.max(1, Number(s.exam_count || 1)), 0);
+  const entries = subjects.map((s, idx) => {
+    const exact = (Math.max(1, Number(s.exam_count || 1)) / totalWeight) * requestedCount;
+    const floorVal = Math.floor(exact);
+    return { id: s.id, idx, quota: floorVal, remainder: exact - floorVal };
+  });
+  let allocated = entries.reduce((acc, e) => acc + e.quota, 0);
+  const byRem = [...entries].sort((a, b) => (b.remainder - a.remainder) || (a.idx - b.idx));
+  let cursor = 0;
+  while (allocated < requestedCount && byRem.length > 0) {
+    byRem[cursor % byRem.length].quota += 1;
+    allocated++;
+    cursor++;
+  }
+  return entries.filter(e => e.quota > 0).map(e => ({ id: e.id, quota: e.quota }));
+}
+
+async function fetchQuestionsByIdsOrdered(userId, ids, pCols) {
+  if (!ids || ids.length === 0) return [];
+  const r = await query(`
+    SELECT q.*, ${pCols}
+    FROM questions q
+    LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
+    WHERE q.id = ANY($2::text[]) AND q.status = 'published'
+  `, [userId, ids]);
+  const byId = new Map(r.rows.map(row => [row.id, row]));
+  return ids.map(id => byId.get(id)).filter(Boolean);
+}
+
 // ================= Server-Side Quiz Session Generator =================
 app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
   try {
@@ -801,21 +842,26 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       const lesson = lRes.rows[0];
       if (!lesson) return res.status(404).json({ error: 'درسنامه یافت نشد.' });
       const linked = Array.isArray(lesson.linked_question_ids) ? lesson.linked_question_ids : [];
-      const r = await query(`
-        SELECT q.*, ${pCols},
+      const idRes = await query(`
+        SELECT q.id,
           CASE
-            WHEN q.id = ANY($2::text[]) THEN 1
-            WHEN q.subject_id = $3 AND q.subtopic = $4 THEN 2
-            WHEN q.subject_id = $3 THEN 3
+            WHEN q.id = ANY($1::text[]) THEN 1
+            WHEN q.subject_id = $2 AND q.subtopic = $3 THEN 2
+            WHEN q.subject_id = $2 THEN 3
             ELSE 4
           END AS match_rank
         FROM questions q
-        LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
-        WHERE q.status = 'published' AND (q.id = ANY($2::text[]) OR q.subject_id = $3)
-        ORDER BY match_rank ASC, RANDOM()
-        LIMIT $5
-      `, [userId, linked, lesson.subject_id, lesson.subtopic, Math.min(requestedCount, 20)]);
-      rows = r.rows;
+        WHERE q.status = 'published' AND (q.id = ANY($1::text[]) OR q.subject_id = $2)
+      `, [linked, lesson.subject_id, lesson.subtopic]);
+      const tiers = [1, 2, 3, 4];
+      const limitLesson = Math.min(requestedCount, 20);
+      const pickedIds = [];
+      for (const tier of tiers) {
+        if (pickedIds.length >= limitLesson) break;
+        const tierIds = idRes.rows.filter(r => r.match_rank === tier).map(r => r.id);
+        pickedIds.push(...pickRandomItems(tierIds, limitLesson - pickedIds.length));
+      }
+      rows = await fetchQuestionsByIdsOrdered(userId, pickedIds, pCols);
       title = title || `تست‌های ${lesson.subtopic}`;
     } else if (source === 'stage') {
       const track = req.body.track === 'preintern' ? 'preintern' : 'residency';
@@ -828,39 +874,26 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       }
       stageMeta = { track, stageNumber: bp.stage };
       const limitQ = Math.min(requestedCount, bp.targetQ);
+      let pickedIds = [];
       if (bp.subjects.includes('all')) {
-        const r = await query(`
-          SELECT q.*, ${pCols}
-          FROM questions q
-          LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
-          WHERE q.status = 'published'
-          ORDER BY RANDOM()
-          LIMIT $2
-        `, [userId, limitQ]);
-        rows = r.rows;
+        const idRes = await query(`SELECT id FROM questions WHERE status = 'published'`);
+        pickedIds = pickRandomItems(idRes.rows.map(r => r.id), limitQ);
       } else {
-        const r = await query(`
-          SELECT q.*, ${pCols}
-          FROM questions q
-          LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
-          WHERE q.status = 'published' AND q.subject_id = ANY($2::text[])
-          ORDER BY RANDOM()
-          LIMIT $3
-        `, [userId, bp.subjects, limitQ]);
-        rows = r.rows;
-        if (rows.length < Math.min(limitQ, 6)) {
-          const picked = rows.map(x => x.id);
-          const extra = await query(`
-            SELECT q.*, ${pCols}
-            FROM questions q
-            LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
-            WHERE q.status = 'published' AND NOT (q.id = ANY($2::text[]))
-            ORDER BY RANDOM()
-            LIMIT $3
-          `, [userId, picked, Math.max(0, Math.min(limitQ, 10) - rows.length)]);
-          rows = [...rows, ...extra.rows];
+        const idRes = await query(
+          `SELECT id FROM questions WHERE status = 'published' AND subject_id = ANY($1::text[])`,
+          [bp.subjects]
+        );
+        pickedIds = pickRandomItems(idRes.rows.map(r => r.id), limitQ);
+        if (pickedIds.length < Math.min(limitQ, 6)) {
+          const extraRes = await query(
+            `SELECT id FROM questions WHERE status = 'published' AND NOT (id = ANY($1::text[]))`,
+            [pickedIds]
+          );
+          const need = Math.max(0, Math.min(limitQ, 10) - pickedIds.length);
+          pickedIds = [...pickedIds, ...pickRandomItems(extraRes.rows.map(r => r.id), need)];
         }
       }
+      rows = await fetchQuestionsByIdsOrdered(userId, pickedIds, pCols);
       title = title || bp.title;
     } else if (source === 'custom') {
       // آزمون‌ساز هوشمند در ۳ مود: درسمحور | مبحث‌محور | مروری
@@ -902,54 +935,63 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
         conds.push(`p.answered_at IS NULL`);
       }
 
-      params.push(requestedCount);
-      const r = await query(`
-        SELECT q.*, ${pCols}
+      const idRes = await query(`
+        SELECT q.id, (CASE WHEN p.answered_at IS NULL THEN 0 ELSE 1 END) AS is_solved
         FROM questions q
         LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
         WHERE ${conds.join(' AND ')}
-        ORDER BY (CASE WHEN p.answered_at IS NULL THEN 0 ELSE 1 END), RANDOM()
-        LIMIT $${idx}
       `, params);
-      rows = r.rows;
+      const unsolvedIds = idRes.rows.filter(r => r.is_solved === 0).map(r => r.id);
+      const solvedIds = idRes.rows.filter(r => r.is_solved === 1).map(r => r.id);
+      const pickedIds = pickRandomItems(unsolvedIds, requestedCount);
+      if (pickedIds.length < requestedCount) {
+        pickedIds.push(...pickRandomItems(solvedIds, requestedCount - pickedIds.length));
+      }
+      rows = await fetchQuestionsByIdsOrdered(userId, pickedIds, pCols);
       const modeNames = { subject: 'درسمحور', subtopic: 'مبحث‌محور', review: 'مروری' };
       title = title || `آزمون هوشمند ${modeNames[builderMode]} (${rows.length} تست)`;
     } else if (source === 'national') {
       const subjRes = await query('SELECT id, exam_count FROM subjects ORDER BY sort_order ASC');
-      const totalWeight = subjRes.rows.reduce((acc, s) => acc + s.exam_count, 0) || 200;
-      const pickedIds = new Set();
-      const pickedRows = [];
+      const quotas = computeWeightedNationalQuotas(subjRes.rows, requestedCount);
+      let pickedIds = [];
 
-      for (const s of subjRes.rows) {
-        const quota = Math.max(1, Math.round((s.exam_count / totalWeight) * requestedCount));
-        const r = await query(`
-          SELECT q.*, ${pCols}
-          FROM questions q
-          LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
-          WHERE q.status = 'published' AND q.subject_id = $2
-          ORDER BY RANDOM()
-          LIMIT $3
-        `, [userId, s.id, quota]);
-        for (const row of r.rows) {
-          if (!pickedIds.has(row.id) && pickedRows.length < requestedCount) {
-            pickedIds.add(row.id);
-            pickedRows.push(row);
-          }
+      if (quotas.length > 0) {
+        const seed = crypto.randomBytes(6).toString('hex');
+        const qParams = [seed];
+        const qClauses = [];
+        let p = 2;
+        for (const qt of quotas) {
+          qClauses.push(`($${p++}::text, $${p++}::int)`);
+          qParams.push(qt.id, qt.quota);
         }
+        const natRes = await query(`
+          WITH quotas (subject_id, quota) AS (
+            VALUES ${qClauses.join(', ')}
+          ),
+          ranked AS (
+            SELECT q.id, q.subject_id,
+                   ROW_NUMBER() OVER (PARTITION BY q.subject_id ORDER BY md5(q.id || $1)) AS rn
+            FROM questions q
+            JOIN quotas qt ON qt.subject_id = q.subject_id
+            WHERE q.status = 'published'
+          )
+          SELECT r.id
+          FROM ranked r
+          JOIN quotas qt ON qt.subject_id = r.subject_id
+          WHERE r.rn <= qt.quota
+        `, qParams);
+        pickedIds = pickRandomItems(natRes.rows.map(r => r.id), requestedCount);
       }
-      if (pickedRows.length < requestedCount) {
-        const remaining = requestedCount - pickedRows.length;
-        const extra = await query(`
-          SELECT q.*, ${pCols}
-          FROM questions q
-          LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
-          WHERE q.status = 'published' AND NOT (q.id = ANY($2::text[]))
-          ORDER BY RANDOM()
-          LIMIT $3
-        `, [userId, Array.from(pickedIds), remaining]);
-        pickedRows.push(...extra.rows);
+
+      if (pickedIds.length < requestedCount) {
+        const extraRes = await query(
+          `SELECT id FROM questions WHERE status = 'published' AND NOT (id = ANY($1::text[]))`,
+          [pickedIds]
+        );
+        pickedIds.push(...pickRandomItems(extraRes.rows.map(r => r.id), requestedCount - pickedIds.length));
       }
-      rows = pickedRows;
+
+      rows = await fetchQuestionsByIdsOrdered(userId, pickedIds, pCols);
       title = title || `شبیه‌ساز آزمون کشوری دوره ۵۴ (${rows.length} سوال)`;
     } else if (source === 'fsrs' && req.user) {
       const r = await query(`
@@ -1021,16 +1063,19 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
       if (onlyUnsolved && req.user) {
         conds.push(`p.answered_at IS NULL`);
       }
-      params.push(requestedCount);
-      const r = await query(`
-        SELECT q.*, ${pCols}
+      const idRes = await query(`
+        SELECT q.id, (CASE WHEN p.answered_at IS NULL THEN 0 ELSE 1 END) AS is_solved
         FROM questions q
         LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
         WHERE ${conds.join(' AND ')}
-        ORDER BY (CASE WHEN p.answered_at IS NULL THEN 0 ELSE 1 END), RANDOM()
-        LIMIT $${idx}
       `, params);
-      rows = r.rows;
+      const unsolvedIds = idRes.rows.filter(r => r.is_solved === 0).map(r => r.id);
+      const solvedIds = idRes.rows.filter(r => r.is_solved === 1).map(r => r.id);
+      const pickedIds = pickRandomItems(unsolvedIds, requestedCount);
+      if (pickedIds.length < requestedCount) {
+        pickedIds.push(...pickRandomItems(solvedIds, requestedCount - pickedIds.length));
+      }
+      rows = await fetchQuestionsByIdsOrdered(userId, pickedIds, pCols);
       title = title || (source === 'cycle54' ? 'تست‌های تغییرات جدید دوره ۵۴' : 'تمرین هوشمند');
     }
 
@@ -1188,12 +1233,20 @@ app.post('/api/quiz/rate', requireAuth, async (req, res) => {
     const prev = prevRes.rows[0];
     if (!prev) return res.status(404).json({ error: 'ابتدا به این سوال پاسخ دهید.' });
 
+    // Prevent rapid repeated rating clicks within 60s from compounding fsrs_box
+    const lastRevMs = prev.last_reviewed_at ? new Date(prev.last_reviewed_at).getTime() : 0;
+    const answeredMs = prev.answered_at ? new Date(prev.answered_at).getTime() : 0;
+    const alreadyManuallyRated = lastRevMs > 0 && ((answeredMs > 0 && lastRevMs - answeredMs >= 2000) || (answeredMs === 0 && Number(prev.fsrs_reps || 0) > 0));
+    if (alreadyManuallyRated && Date.now() - lastRevMs < 60000) {
+      return res.status(429).json({ error: 'امتیاز مرور این سوال در همین نشست به‌تازگی ثبت شده است.' });
+    }
+
     const nextFsrs = computeNextFsrs(prev, rating !== 'again', rating);
     await query(`
       UPDATE user_question_progress
-      SET fsrs_box = $1, fsrs_lapses = $2, next_review_at = $3, last_reviewed_at = NOW()
-      WHERE user_id = $4 AND question_id = $5
-    `, [nextFsrs.box, nextFsrs.lapses, nextFsrs.nextReviewAt, req.user.id, questionId]);
+      SET fsrs_box = $1, fsrs_reps = $2, fsrs_lapses = $3, next_review_at = $4, last_reviewed_at = NOW()
+      WHERE user_id = $5 AND question_id = $6
+    `, [nextFsrs.box, nextFsrs.reps, nextFsrs.lapses, nextFsrs.nextReviewAt, req.user.id, questionId]);
 
     res.json({ fsrs: nextFsrs, message: 'برنامه مرور هوشمند FSRS تنظیم شد.' });
   } catch {
@@ -1204,7 +1257,8 @@ app.post('/api/quiz/rate', requireAuth, async (req, res) => {
 // ================= Exam Mode: Atomic Bulk Submission =================
 app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
   try {
-    const questionIds = Array.isArray(req.body.questionIds) ? req.body.questionIds.slice(0, 200) : [];
+    const rawIds = Array.isArray(req.body.questionIds) ? req.body.questionIds.slice(0, 200) : [];
+    const questionIds = Array.from(new Set(rawIds.map(id => String(id || '').trim()).filter(Boolean)));
     const answers = req.body.answers && typeof req.body.answers === 'object' ? req.body.answers : {};
     const elapsedSec = Math.max(1, Number(req.body.elapsedSec) || 60);
 
@@ -1280,17 +1334,45 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
           [req.user.id, allIds]
         );
         const prevMap = new Map(prevRes.rows.map(r => [r.question_id, r]));
+        const dailyBySubject = new Map();
+        const addDaily = (subjectId, { tests = 0, corr = 0, wrg = 0, blnk = 0, sec = 0 }) => {
+          if (!subjectId) return;
+          const cur = dailyBySubject.get(subjectId) || { tests: 0, corr: 0, wrg: 0, blnk: 0, sec: 0 };
+          cur.tests += tests;
+          cur.corr += corr;
+          cur.wrg += wrg;
+          cur.blnk += blnk;
+          cur.sec += sec;
+          dailyBySubject.set(subjectId, cur);
+        };
 
-        for (const item of toSave) {
-          const prev = prevMap.get(item.qId);
-          const nextFsrs = computeNextFsrs(prev, item.isCorrect, item.isCorrect ? 'good' : 'again');
-          if (!prev || !prev.xp_awarded) {
-            xpGained += item.isCorrect ? 15 : 5;
+        if (toSave.length > 0) {
+          const valClauses = [];
+          const valParams = [];
+          let p = 1;
+          for (const item of toSave) {
+            const prev = prevMap.get(item.qId);
+            const nextFsrs = computeNextFsrs(prev, item.isCorrect, item.isCorrect ? 'good' : 'again');
+            if (!prev || !prev.xp_awarded) {
+              xpGained += item.isCorrect ? 15 : 5;
+            }
+            valClauses.push(`($${p++},$${p++},$${p++},$${p++},FALSE,$${p++},NOW(),$${p++},$${p++},$${p++},$${p++},NOW(),TRUE)`);
+            valParams.push(
+              req.user.id, item.qId, item.sel, item.isCorrect, avgSec,
+              nextFsrs.box, nextFsrs.reps, nextFsrs.lapses, nextFsrs.nextReviewAt
+            );
+            addDaily(item.subjectId, {
+              tests: 1,
+              corr: item.isCorrect ? 1 : 0,
+              wrg: item.isCorrect ? 0 : 1,
+              sec: Math.min(240, avgSec)
+            });
           }
+
           await client.query(`
             INSERT INTO user_question_progress
               (user_id, question_id, selected_index, is_correct, is_blank, time_spent_sec, answered_at, fsrs_box, fsrs_reps, fsrs_lapses, next_review_at, last_reviewed_at, xp_awarded)
-            VALUES ($1,$2,$3,$4,FALSE,$5,NOW(),$6,$7,$8,$9,NOW(),TRUE)
+            VALUES ${valClauses.join(', ')}
             ON CONFLICT (user_id, question_id) DO UPDATE SET
               selected_index = EXCLUDED.selected_index,
               is_correct = EXCLUDED.is_correct,
@@ -1303,40 +1385,52 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
               next_review_at = EXCLUDED.next_review_at,
               last_reviewed_at = NOW(),
               xp_awarded = TRUE
-          `, [req.user.id, item.qId, item.sel, item.isCorrect, avgSec, nextFsrs.box, nextFsrs.reps, nextFsrs.lapses, nextFsrs.nextReviewAt]);
-
-          await recordDailyActivity(client.query.bind(client), {
-            userId: req.user.id,
-            subjectId: item.subjectId,
-            tests: 1,
-            correct: item.isCorrect ? 1 : 0,
-            wrong: item.isCorrect ? 0 : 1,
-            blank: 0,
-            studySeconds: Math.min(240, avgSec)
-          });
+          `, valParams);
         }
 
-        // ثبت سوالات سفید/نزده در باکس مرور هوشمند
-        for (const bItem of blankItems) {
+        if (blankItems.length > 0) {
+          const blankClauses = [];
+          const blankParams = [];
+          let p = 1;
+          for (const bItem of blankItems) {
+            blankClauses.push(`($${p++},$${p++},TRUE,NOW(),NOW() + INTERVAL '12 hours')`);
+            blankParams.push(req.user.id, bItem.qId);
+            addDaily(bItem.subjectId, {
+              blnk: 1,
+              sec: Math.min(60, avgSec)
+            });
+          }
+
           await client.query(`
             INSERT INTO user_question_progress
               (user_id, question_id, is_blank, last_reviewed_at, next_review_at)
-            VALUES ($1, $2, TRUE, NOW(), NOW() + INTERVAL '12 hours')
+            VALUES ${blankClauses.join(', ')}
             ON CONFLICT (user_id, question_id) DO UPDATE SET
               is_blank = TRUE,
               last_reviewed_at = NOW(),
               next_review_at = COALESCE(user_question_progress.next_review_at, NOW() + INTERVAL '12 hours')
-          `, [req.user.id, bItem.qId]);
+          `, blankParams);
+        }
 
-          await recordDailyActivity(client.query.bind(client), {
-            userId: req.user.id,
-            subjectId: bItem.subjectId,
-            tests: 0,
-            correct: 0,
-            wrong: 0,
-            blank: 1,
-            studySeconds: Math.min(60, avgSec)
-          });
+        if (dailyBySubject.size > 0) {
+          const today = getTehranDateString();
+          const dClauses = [];
+          const dParams = [];
+          let p = 1;
+          for (const [subjectId, agg] of dailyBySubject.entries()) {
+            dClauses.push(`($${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++})`);
+            dParams.push(req.user.id, today, subjectId, agg.tests, agg.corr, agg.wrg, agg.blnk, agg.sec);
+          }
+          await client.query(`
+            INSERT INTO user_daily_activity (user_id, activity_date, subject_id, tests_count, correct_count, wrong_count, blank_count, study_seconds)
+            VALUES ${dClauses.join(', ')}
+            ON CONFLICT (user_id, activity_date, subject_id) DO UPDATE SET
+              tests_count = user_daily_activity.tests_count + EXCLUDED.tests_count,
+              correct_count = user_daily_activity.correct_count + EXCLUDED.correct_count,
+              wrong_count = user_daily_activity.wrong_count + EXCLUDED.wrong_count,
+              blank_count = user_daily_activity.blank_count + EXCLUDED.blank_count,
+              study_seconds = user_daily_activity.study_seconds + EXCLUDED.study_seconds
+          `, dParams);
         }
 
         if (stageMeta && ['residency', 'preintern'].includes(stageMeta.track) && Number.isInteger(Number(stageMeta.stageNumber))) {
@@ -1646,14 +1740,19 @@ app.get('/api/features/catalog', optionalAuth, async (req, res) => {
 app.get('/api/quiz/random-sample', optionalAuth, async (req, res) => {
   try {
     const userId = req.user?.id || '__guest__';
+    const cntRes = await query(`SELECT COUNT(*)::int AS cnt FROM questions WHERE status = 'published' AND is_vip = FALSE`);
+    const total = cntRes.rows[0]?.cnt || 0;
+    if (total === 0) return res.status(404).json({ error: 'سوال نمونه‌ای یافت نشد.' });
+
+    const offset = Math.floor(Math.random() * total);
     const r = await query(`
       SELECT q.*, p.is_bookmarked, p.is_doubtful, p.is_blank, p.personal_note, p.explanation_highlights
       FROM questions q
       LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
       WHERE q.status = 'published' AND q.is_vip = FALSE
-      ORDER BY RANDOM()
-      LIMIT 1
-    `, [userId]);
+      ORDER BY q.id ASC
+      LIMIT 1 OFFSET $2
+    `, [userId, offset]);
     const row = r.rows[0];
     if (!row) return res.status(404).json({ error: 'سوال نمونه‌ای یافت نشد.' });
     res.json({
@@ -1738,12 +1837,23 @@ app.get('/api/review/boxes', optionalAuth, async (req, res) => {
       });
     }
     const { rows } = await query(`
-      SELECT q.id, q.subject_id, q.subtopic, q.difficulty, q.stem, q.year,
-             p.is_correct, p.is_blank, p.is_doubtful, p.is_bookmarked, p.fsrs_box, p.next_review_at, p.answered_at, p.personal_note
+      SELECT q.id, q.subject_id, q.subtopic, q.difficulty, q.year,
+             CASE WHEN LENGTH(q.stem) > 120 THEN LEFT(q.stem, 120) || '...' ELSE q.stem END AS stem_preview,
+             COALESCE(LENGTH(TRIM(p.personal_note)), 0) > 0 AS has_note,
+             p.is_correct, p.is_blank, p.is_doubtful, p.fsrs_box, p.next_review_at, p.answered_at
       FROM user_question_progress p
       JOIN questions q ON q.id = p.question_id
       WHERE p.user_id = $1 AND q.status = 'published'
+        AND (
+          p.is_correct = FALSE
+          OR p.is_blank = TRUE
+          OR p.is_doubtful = TRUE
+          OR (p.answered_at IS NOT NULL AND q.difficulty = 'hard')
+          OR (p.next_review_at IS NOT NULL AND p.next_review_at <= NOW())
+          OR (p.answered_at IS NOT NULL AND p.fsrs_box <= 1)
+        )
       ORDER BY p.last_reviewed_at DESC NULLS LAST, p.answered_at DESC NULLS LAST
+      LIMIT 600
     `, [req.user.id]);
 
     const now = Date.now();
@@ -1753,8 +1863,8 @@ app.get('/api/review/boxes', optionalAuth, async (req, res) => {
       subtopic: r.subtopic,
       difficulty: r.difficulty,
       year: r.year,
-      stemPreview: r.stem.length > 120 ? r.stem.slice(0, 120) + '...' : r.stem,
-      hasNote: Boolean(r.personal_note && r.personal_note.trim())
+      stemPreview: r.stem_preview || '',
+      hasNote: Boolean(r.has_note)
     });
 
     const wrong = rows.filter(r => r.is_correct === false).map(mapPreview);
@@ -1870,7 +1980,8 @@ app.get('/api/analytics/assistant', optionalAuth, async (req, res) => {
     if (req.user) {
       const [pRes, dRes] = await Promise.all([
         query(`
-          SELECT p.*, q.subject_id, q.difficulty, q.cycle54_tag
+          SELECT p.answered_at, p.is_correct, p.is_blank, p.is_doubtful, p.is_bookmarked,
+                 p.time_spent_sec, p.fsrs_box, q.subject_id, q.difficulty, q.cycle54_tag
           FROM user_question_progress p
           JOIN questions q ON q.id = p.question_id
           WHERE p.user_id = $1 AND q.status = 'published'
@@ -1900,7 +2011,8 @@ app.get('/api/analytics/assistant', optionalAuth, async (req, res) => {
       progressRows,
       dailyRows,
       daysLeft,
-      totalBank: totalQRes.rows[0]?.total || 0
+      totalBank: totalQRes.rows[0]?.total || 0,
+      todayStr: getTehranDateString()
     });
 
     res.json({
@@ -3031,6 +3143,7 @@ app.delete('/api/admin/questions', requireAdmin, async (req, res) => {
         const del = await client.query('DELETE FROM questions RETURNING id');
         count = del.rows.length;
         await client.query(`UPDATE lessons SET linked_question_ids = '[]'::jsonb WHERE jsonb_array_length(linked_question_ids) > 0`);
+        await client.query(`UPDATE study_capsules SET linked_question_ids = '[]'::jsonb, updated_at = NOW() WHERE jsonb_array_length(linked_question_ids) > 0`);
       } else {
         const del = await client.query('DELETE FROM questions WHERE subject_id = $1 RETURNING id', [rawSubject]);
         count = del.rows.length;
@@ -3043,6 +3156,16 @@ app.delete('/api/admin/questions', requireAdmin, async (req, res) => {
               FROM jsonb_array_elements_text(linked_question_ids) elem
               WHERE NOT (elem = ANY($1::text[]))
             )
+            WHERE jsonb_array_length(linked_question_ids) > 0
+          `, [deletedIds]);
+          await client.query(`
+            UPDATE study_capsules
+            SET linked_question_ids = (
+              SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb)
+              FROM jsonb_array_elements_text(linked_question_ids) elem
+              WHERE NOT (elem = ANY($1::text[]))
+            ),
+            updated_at = NOW()
             WHERE jsonb_array_length(linked_question_ids) > 0
           `, [deletedIds]);
         }
@@ -3070,7 +3193,7 @@ app.delete('/api/admin/questions/:id', requireAdmin, async (req, res) => {
     const deleted = await withTransaction(async (client) => {
       const del = await client.query('DELETE FROM questions WHERE id = $1 RETURNING id', [req.params.id]);
       if (del.rows.length === 0) return false;
-      // پاکسازی شناسه‌های یتیم از درسنامه‌ها
+      // پاکسازی شناسه‌های یتیم از درسنامه‌ها و کپسول‌ها
       await client.query(`
         UPDATE lessons
         SET linked_question_ids = (
@@ -3078,6 +3201,16 @@ app.delete('/api/admin/questions/:id', requireAdmin, async (req, res) => {
           FROM jsonb_array_elements_text(linked_question_ids) elem
           WHERE elem <> $1
         )
+        WHERE linked_question_ids ? $1
+      `, [req.params.id]);
+      await client.query(`
+        UPDATE study_capsules
+        SET linked_question_ids = (
+          SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb)
+          FROM jsonb_array_elements_text(linked_question_ids) elem
+          WHERE elem <> $1
+        ),
+        updated_at = NOW()
         WHERE linked_question_ids ? $1
       `, [req.params.id]);
       await client.query(
@@ -3138,35 +3271,67 @@ app.post('/api/admin/questions/bulk', requireAdmin, async (req, res) => {
     }
 
     if (analysis.validQuestions.length > 0) {
+      const BATCH_SIZE = 100;
       await withTransaction(async (client) => {
-        for (let i = 0; i < analysis.validQuestions.length; i++) {
-          const entry = analysis.validQuestions[i];
-          const q = entry.question;
-          const spName = `sp_bulk_q_${i}`;
+        for (let start = 0; start < analysis.validQuestions.length; start += BATCH_SIZE) {
+          const batch = analysis.validQuestions.slice(start, start + BATCH_SIZE);
+          const batchSp = `sp_bulk_batch_${start}`;
           try {
-            await client.query(`SAVEPOINT ${spName}`);
-            const stemHash = computeStemHash(q.subjectId, q.stem);
-            const id = 'q-' + crypto.randomBytes(6).toString('hex');
-
+            await client.query(`SAVEPOINT ${batchSp}`);
+            const clauses = [];
+            const params = [];
+            let p = 1;
+            for (const entry of batch) {
+              const q = entry.question;
+              const stemHash = computeStemHash(q.subjectId, q.stem);
+              const id = 'q-' + crypto.randomBytes(6).toString('hex');
+              clauses.push(`($${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++}::jsonb,$${p++},$${p++},$${p++},$${p++},'published')`);
+              params.push(
+                id, q.subjectId, q.subtopic || 'عمومی', q.year || 'تالیفی دوره ۵۴',
+                q.difficulty, Boolean(q.isVip), Boolean(q.cycle54Tag), q.reference || 'رفرنس دوره ۵۴',
+                q.stem, stemHash, JSON.stringify(q.options), q.correctIndex,
+                q.explanation || '', q.trapNote || '', sanitizeImageUrl(q.imageUrl)
+              );
+            }
             const ins = await client.query(`
               INSERT INTO questions (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status)
-              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published')
+              VALUES ${clauses.join(', ')}
               ON CONFLICT (stem_hash) DO NOTHING
               RETURNING id
-            `, [
-              id, q.subjectId, q.subtopic || 'عمومی', q.year || 'تالیفی دوره ۵۴',
-              q.difficulty, Boolean(q.isVip), Boolean(q.cycle54Tag), q.reference || 'رفرنس دوره ۵۴',
-              q.stem, stemHash, JSON.stringify(q.options), q.correctIndex,
-              q.explanation || '', q.trapNote || '', sanitizeImageUrl(q.imageUrl)
-            ]);
-            await client.query(`RELEASE SAVEPOINT ${spName}`);
-
-            if (ins.rows.length > 0) added++;
-            else skippedDuplicates++;
-          } catch (rowErr) {
-            try { await client.query(`ROLLBACK TO SAVEPOINT ${spName}`); } catch {}
-            invalidCount++;
-            pushRowError(entry.rowNumber, `خطای ثبت در دیتابیس (${rowErr.code || 'DB'})`, q.stem);
+            `, params);
+            await client.query(`RELEASE SAVEPOINT ${batchSp}`);
+            added += ins.rows.length;
+            skippedDuplicates += batch.length - ins.rows.length;
+          } catch {
+            try { await client.query(`ROLLBACK TO SAVEPOINT ${batchSp}`); } catch {}
+            for (let i = 0; i < batch.length; i++) {
+              const entry = batch[i];
+              const q = entry.question;
+              const rowSp = `sp_bulk_q_${start + i}`;
+              try {
+                await client.query(`SAVEPOINT ${rowSp}`);
+                const stemHash = computeStemHash(q.subjectId, q.stem);
+                const id = 'q-' + crypto.randomBytes(6).toString('hex');
+                const ins = await client.query(`
+                  INSERT INTO questions (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status)
+                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published')
+                  ON CONFLICT (stem_hash) DO NOTHING
+                  RETURNING id
+                `, [
+                  id, q.subjectId, q.subtopic || 'عمومی', q.year || 'تالیفی دوره ۵۴',
+                  q.difficulty, Boolean(q.isVip), Boolean(q.cycle54Tag), q.reference || 'رفرنس دوره ۵۴',
+                  q.stem, stemHash, JSON.stringify(q.options), q.correctIndex,
+                  q.explanation || '', q.trapNote || '', sanitizeImageUrl(q.imageUrl)
+                ]);
+                await client.query(`RELEASE SAVEPOINT ${rowSp}`);
+                if (ins.rows.length > 0) added++;
+                else skippedDuplicates++;
+              } catch (rowErr) {
+                try { await client.query(`ROLLBACK TO SAVEPOINT ${rowSp}`); } catch {}
+                invalidCount++;
+                pushRowError(entry.rowNumber, `خطای ثبت در دیتابیس (${rowErr.code || 'DB'})`, q.stem);
+              }
+            }
           }
         }
       });
