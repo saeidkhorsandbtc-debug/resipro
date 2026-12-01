@@ -2011,7 +2011,13 @@ function renderProfile() {
 // ================= احراز هویت (بدون افشای رمز ادمین + ادغام پیشرفت مهمان) =================
 async function syncGuestProgressIfAny() {
   const g = state.guestProgress;
-  const hasAny = Object.keys(g.answers || {}).length > 0 || (g.bookmarks || []).length > 0 || (g.doubtful || []).length > 0 || Object.keys(g.highlights || {}).length > 0;
+  const hasAny =
+    Object.keys(g.answers || {}).length > 0 ||
+    (g.bookmarks || []).length > 0 ||
+    (g.doubtful || []).length > 0 ||
+    Object.keys(g.highlights || {}).length > 0 ||
+    Object.keys(g.notes || {}).length > 0 ||
+    Object.keys(g.expHighlights || {}).length > 0;
   if (!hasAny) return;
   try {
     const res = await api('/api/progress/merge', { method: 'POST', body: JSON.stringify({ guestProgress: g }) });

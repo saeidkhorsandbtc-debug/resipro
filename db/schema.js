@@ -202,6 +202,8 @@ CREATE TABLE IF NOT EXISTS payments (
 );
 CREATE INDEX IF NOT EXISTS idx_payments_created ON payments(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_track_id_unique ON payments(track_id) WHERE track_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_authority_unique ON payments(authority) WHERE authority IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS user_ai_usage (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -324,10 +326,15 @@ async function initDatabase() {
     // 6. Seed Default Admin (if no admin exists yet)
     const { rows: adminCountRows } = await client.query(`SELECT COUNT(*)::int AS cnt FROM users WHERE role = 'admin'`);
     const today = getTehranDateString();
+    const isProd = process.env.NODE_ENV === 'production';
     if (adminCountRows[0].cnt === 0) {
-      const adminPhone = (process.env.ADMIN_PHONES || '09120000000').split(',')[0].trim() || '09120000000';
-      const adminPass = process.env.ADMIN_DEFAULT_PASSWORD || (process.env.NODE_ENV === 'production' ? null : 'admin1234');
-      if (adminPass) {
+      const configuredAdminPhone = (process.env.ADMIN_PHONES || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)[0] || '';
+      const adminPhone = configuredAdminPhone || (isProd ? '' : '09120000000');
+      const adminPass = process.env.ADMIN_DEFAULT_PASSWORD || (isProd ? null : 'admin1234');
+      if (adminPhone && adminPass) {
         const hash = bcrypt.hashSync(adminPass, 10);
         await client.query(
           `INSERT INTO users (id, name, phone, password_hash, role, vip_until, streak, last_active_date, xp)
@@ -336,7 +343,7 @@ async function initDatabase() {
           [adminPhone, hash, today]
         );
       } else {
-        console.warn('⚠️ ADMIN_DEFAULT_PASSWORD در محیط production تنظیم نشده؛ با ثبت‌نام شماره موجود در ADMIN_PHONES یا استفاده از ADMIN_MASTER_CODE ادمین شوید.');
+        console.warn('⚠️ ادمین اولیه در محیط production ایجاد نشد؛ ADMIN_PHONES و ADMIN_DEFAULT_PASSWORD را تنظیم کنید یا از طریق کد موجود در admin_codes (ADMIN_MASTER_CODE) پنل مدیریت را فعال کنید.');
       }
     }
 

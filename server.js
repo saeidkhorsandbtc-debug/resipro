@@ -46,11 +46,6 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const JWT_SECRET = process.env.JWT_SECRET || (IS_PROD ? crypto.randomBytes(32).toString('hex') : 'resipro-v2-dev-secret-key');
 const PAYMENT_MODE = (process.env.PAYMENT_MODE || 'sandbox').toLowerCase();
 const DEMO_MODE = process.env.ENABLE_DEMO_ACCOUNTS === 'true' || !IS_PROD;
-const ADMIN_MASTER_CODE = (process.env.ADMIN_MASTER_CODE || (IS_PROD ? '' : 'RESIPRO-ADMIN-54')).trim();
-const ADMIN_PHONES = (process.env.ADMIN_PHONES || '09120000000')
-  .split(',')
-  .map(s => normalizePhone(s))
-  .filter(Boolean);
 
 // ================= Helpers =================
 function normalizePhone(phone) {
@@ -377,18 +372,17 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
         throw err;
       }
 
-      let role = ADMIN_PHONES.includes(phone) ? 'admin' : 'user';
+      let role = 'user';
       let adminGrantedByCode = false;
 
       if (adminCode) {
-        const isMaster = Boolean(ADMIN_MASTER_CODE && adminCode === ADMIN_MASTER_CODE);
         const codeRes = await client.query(
           `UPDATE admin_codes SET used_count = used_count + 1
            WHERE code = $1 AND active = TRUE AND used_count < max_uses
            RETURNING code`,
           [adminCode]
         );
-        if (codeRes.rows.length === 0 && !isMaster) {
+        if (codeRes.rows.length === 0) {
           const err = new Error('کد فعال‌سازی ادمین نامعتبر یا منقضی شده است.');
           err.status = 400;
           throw err;
@@ -474,14 +468,13 @@ app.post('/api/auth/unlock-admin', authLimiter, requireAuth, async (req, res) =>
     }
 
     const updatedUser = await withTransaction(async (client) => {
-      const isMaster = Boolean(ADMIN_MASTER_CODE && code === ADMIN_MASTER_CODE);
       const codeRes = await client.query(
         `UPDATE admin_codes SET used_count = used_count + 1
          WHERE code = $1 AND active = TRUE AND used_count < max_uses
          RETURNING code`,
         [code]
       );
-      if (codeRes.rows.length === 0 && !isMaster) {
+      if (codeRes.rows.length === 0) {
         const err = new Error('کد وارد شده نامعتبر یا ظرفیت استفاده از آن تکمیل شده است.');
         err.status = 403;
         throw err;
@@ -1445,17 +1438,27 @@ app.post('/api/progress/merge', requireAuth, async (req, res) => {
     const answers = guest.answers && typeof guest.answers === 'object' ? Object.entries(guest.answers).slice(0, 200) : [];
     const bookmarks = Array.isArray(guest.bookmarks) ? guest.bookmarks.slice(0, 200) : [];
     const doubtful = Array.isArray(guest.doubtful) ? guest.doubtful.slice(0, 200) : [];
+    const notes = guest.notes && typeof guest.notes === 'object' ? Object.entries(guest.notes).slice(0, 200) : [];
+    const expHighlights = guest.expHighlights && typeof guest.expHighlights === 'object' ? Object.entries(guest.expHighlights).slice(0, 200) : [];
     const highlights = guest.highlights && typeof guest.highlights === 'object' ? Object.entries(guest.highlights).slice(0, 100) : [];
 
     let mergedCount = 0;
 
     await withTransaction(async (client) => {
-      const qIds = Array.from(new Set([...answers.map(([id]) => id), ...bookmarks, ...doubtful]));
+      const qIds = Array.from(new Set([
+        ...answers.map(([id]) => String(id)),
+        ...bookmarks.map(String),
+        ...doubtful.map(String),
+        ...notes.map(([id]) => String(id)),
+        ...expHighlights.map(([id]) => String(id))
+      ].filter(Boolean)));
+
       if (qIds.length > 0) {
         const validQ = await client.query('SELECT id, correct_index FROM questions WHERE id = ANY($1::text[])', [qIds]);
         const validMap = new Map(validQ.rows.map(r => [r.id, Number(r.correct_index)]));
 
-        for (const [qId, ans] of answers) {
+        for (const [rawQId, ans] of answers) {
+          const qId = String(rawQId);
           if (!validMap.has(qId) || !ans) continue;
           const sel = Number(ans.selectedIndex);
           if (!Number.isInteger(sel) || sel < 0 || sel > 3) continue;
@@ -1468,7 +1471,8 @@ app.post('/api/progress/merge', requireAuth, async (req, res) => {
           mergedCount++;
         }
 
-        for (const qId of bookmarks) {
+        for (const rawQId of bookmarks) {
+          const qId = String(rawQId);
           if (!validMap.has(qId)) continue;
           await client.query(`
             INSERT INTO user_question_progress (user_id, question_id, is_bookmarked)
@@ -1477,13 +1481,49 @@ app.post('/api/progress/merge', requireAuth, async (req, res) => {
           `, [req.user.id, qId]);
         }
 
-        for (const qId of doubtful) {
+        for (const rawQId of doubtful) {
+          const qId = String(rawQId);
           if (!validMap.has(qId)) continue;
           await client.query(`
             INSERT INTO user_question_progress (user_id, question_id, is_doubtful, next_review_at)
             VALUES ($1,$2,TRUE,NOW() + INTERVAL '12 hours')
             ON CONFLICT (user_id, question_id) DO UPDATE SET is_doubtful = TRUE
           `, [req.user.id, qId]);
+        }
+
+        for (const [rawQId, rawNote] of notes) {
+          const qId = String(rawQId);
+          if (!validMap.has(qId) || typeof rawNote !== 'string') continue;
+          const cleanNote = rawNote.slice(0, 2000).trim().slice(0, 1500);
+          if (!cleanNote) continue;
+          await client.query(`
+            INSERT INTO user_question_progress (user_id, question_id, personal_note)
+            VALUES ($1,$2,$3)
+            ON CONFLICT (user_id, question_id) DO UPDATE SET
+              personal_note = CASE
+                WHEN COALESCE(LENGTH(TRIM(user_question_progress.personal_note)), 0) = 0 THEN EXCLUDED.personal_note
+                ELSE user_question_progress.personal_note
+              END
+          `, [req.user.id, qId, cleanNote]);
+          mergedCount++;
+        }
+
+        for (const [rawQId, rawHl] of expHighlights) {
+          const qId = String(rawQId);
+          if (!validMap.has(qId)) continue;
+          const cleanHl = normalizeExplanationHighlights(rawHl);
+          if (cleanHl.length === 0) continue;
+          await client.query(`
+            INSERT INTO user_question_progress (user_id, question_id, explanation_highlights)
+            VALUES ($1,$2,$3::jsonb)
+            ON CONFLICT (user_id, question_id) DO UPDATE SET
+              explanation_highlights = CASE
+                WHEN jsonb_array_length(COALESCE(user_question_progress.explanation_highlights, '[]'::jsonb)) = 0
+                  THEN EXCLUDED.explanation_highlights
+                ELSE user_question_progress.explanation_highlights
+              END
+          `, [req.user.id, qId, JSON.stringify(cleanHl)]);
+          mergedCount++;
         }
       }
 
@@ -1882,8 +1922,61 @@ async function loadAiConfig() {
   }
 }
 
-// ================= AI Clinical Tutor (Auth + VIP Protected + @google/genai / Admin Manual API) =================
+function checkAiAccess(user, runtime, featureLabel = 'سرویس هوش مصنوعی') {
+  if (user.role === 'admin') return { allowed: true };
+  const vip = isUserVip(user);
+  if (runtime.userAccess === 'admin_only') {
+    return {
+      allowed: false,
+      status: 403,
+      error: `${featureLabel} در حال حاضر فقط برای مدیران سیستم فعال است.`
+    };
+  }
+  if (runtime.userAccess === 'vip' && !vip) {
+    return {
+      allowed: false,
+      status: 403,
+      vipRequired: true,
+      error: `استفاده از ${featureLabel} ویژه مشترکین VIP است.`
+    };
+  }
+  return { allowed: true };
+}
+
+async function reserveAiQuota(user, runtime, today) {
+  if (user.role === 'admin') return { ok: true, reserved: false };
+  const { rows } = await query(
+    `INSERT INTO user_ai_usage (user_id, usage_date, generations_count, updated_at)
+     VALUES ($1, $2, 1, NOW())
+     ON CONFLICT (user_id, usage_date) DO UPDATE
+     SET generations_count = user_ai_usage.generations_count + 1, updated_at = NOW()
+     WHERE user_ai_usage.generations_count < $3
+     RETURNING generations_count`,
+    [user.id, today, runtime.dailyUserQuota]
+  );
+  if (rows.length === 0) {
+    return {
+      ok: false,
+      status: 429,
+      error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت استفاده از هوش مصنوعی) به پایان رسیده است. فردا دوباره تلاش کنید.`
+    };
+  }
+  return { ok: true, reserved: true };
+}
+
+async function releaseAiQuotaReservation(userId, today) {
+  await query(
+    `UPDATE user_ai_usage
+     SET generations_count = GREATEST(0, generations_count - 1), updated_at = NOW()
+     WHERE user_id = $1 AND usage_date = $2`,
+    [userId, today]
+  );
+}
+
+// ================= AI Clinical Tutor (Auth + VIP + Quota Protected + @google/genai / Admin Manual API) =================
 app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
+  const today = getTehranDateString();
+  let quotaReserved = false;
   try {
     const { questionId, lessonId } = req.body;
     const prompt = String(req.body.prompt || '').trim();
@@ -1891,24 +1984,43 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'سوال بالینی خود را بین ۲ تا ۱۰۰۰ کاراکتر وارد کنید.' });
     }
 
+    const aiConfig = await loadAiConfig();
+    const runtime = getAiRuntimeStatus(aiConfig);
+    const access = checkAiAccess(req.user, runtime, 'استاد هوشمند بالینی');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: Boolean(access.vipRequired) });
+    }
+
     const vip = isUserVip(req.user);
     let question = null;
     let lesson = null;
 
     if (questionId) {
-      const r = await query('SELECT * FROM questions WHERE id = $1', [String(questionId)]);
+      const r = await query(`SELECT * FROM questions WHERE id = $1 AND status = 'published'`, [String(questionId)]);
       question = r.rows[0] || null;
-      if (question && question.is_vip && !vip) {
+      if (!question) {
+        return res.status(404).json({ error: 'سوال انتخاب‌شده یافت نشد.' });
+      }
+      if (question.is_vip && !vip) {
         return res.status(403).json({ error: 'استاد هوشمند برای سوالات VIP فقط برای مشترکین ویژه فعال است.', vipRequired: true });
       }
     }
     if (lessonId) {
       const r = await query('SELECT * FROM lessons WHERE id = $1', [String(lessonId)]);
       lesson = r.rows[0] || null;
-      if (lesson && lesson.is_vip && !vip) {
+      if (!lesson) {
+        return res.status(404).json({ error: 'درسنامه انتخاب‌شده یافت نشد.' });
+      }
+      if (lesson.is_vip && !vip) {
         return res.status(403).json({ error: 'استاد هوشمند برای درسنامه‌های VIP فقط برای مشترکین ویژه فعال است.', vipRequired: true });
       }
     }
+
+    const reservation = await reserveAiQuota(req.user, runtime, today);
+    if (!reservation.ok) {
+      return res.status(reservation.status).json({ error: reservation.error });
+    }
+    quotaReserved = reservation.reserved;
 
     const contextText = question
       ? `سوال دستیاری: ${question.stem}\nگزینه‌ها: ${(question.options || []).join(' | ')}\nپاسخ صحیح: ${(question.options || [])[question.correct_index]}\nمنبع: ${question.reference}\nتوضیح: ${question.explanation}`
@@ -1916,7 +2028,6 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
         ? `درسنامه: ${lesson.title}\nمنبع: ${lesson.reference}\nاولین اقدام: ${lesson.first_step || ''}\nدرمان: ${lesson.best_treatment || ''}\nتله طراح: ${lesson.trap || ''}\nنکات: ${(lesson.pearls || []).join(' - ')}`
         : 'آزمون دستیاری پزشکی ایران دوره ۵۴';
 
-    const aiConfig = await loadAiConfig();
     const { text, engineInfo } = await generateTextWithAi({
       config: aiConfig,
       systemInstruction: 'تو استاد برتر آزمون دستیاری پزشکی ایران (دوره ۵۴ - رفرنس‌های هریسون ۲۲، لارنس ۷، امینوف ۱۱، نلسون ۹، بکمن ۹) هستی. کوتاه، دقیق، بالینی و به فارسی روان پاسخ بده.',
@@ -1925,6 +2036,9 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
     });
     res.json({ reply: text, source: engineInfo.mode === 'manual' ? 'manual-api' : 'gemini', model: engineInfo.model });
   } catch (err) {
+    if (quotaReserved && (!err.status || err.status >= 500)) {
+      await releaseAiQuotaReservation(req.user.id, today).catch(() => {});
+    }
     res.status(err.status || 500).json({ error: err.message || 'خطا در پردازش سوال بالینی.' });
   }
 });
@@ -1969,33 +2083,17 @@ app.get('/api/ai/status', requireAuth, async (req, res) => {
 });
 
 app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) => {
+  const today = getTehranDateString();
+  let quotaReserved = false;
   try {
     const aiConfig = await loadAiConfig();
     const runtime = getAiRuntimeStatus(aiConfig);
     const isAdmin = req.user.role === 'admin';
     const vip = isUserVip(req.user);
 
-    if (!isAdmin) {
-      if (runtime.userAccess === 'admin_only') {
-        return res.status(403).json({ error: 'موتور سوال‌سازی هوشمند در حال حاضر فقط برای مدیران سیستم فعال است.' });
-      }
-      if (runtime.userAccess === 'vip' && !vip) {
-        return res.status(403).json({ error: 'استفاده از موتور سوال‌سازی هوشمند ویژه مشترکین VIP است.', vipRequired: true });
-      }
-    }
-
-    const today = getTehranDateString();
-    if (!isAdmin) {
-      const usageRes = await query(
-        'SELECT generations_count FROM user_ai_usage WHERE user_id = $1 AND usage_date = $2',
-        [req.user.id, today]
-      );
-      const usedToday = usageRes.rows[0]?.generations_count || 0;
-      if (usedToday >= runtime.dailyUserQuota) {
-        return res.status(429).json({
-          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت تولید سوال) به پایان رسیده است. فردا دوباره تلاش کنید.`
-        });
-      }
+    const access = checkAiAccess(req.user, runtime, 'موتور سوال‌سازی هوشمند');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: Boolean(access.vipRequired) });
     }
 
     const lessonId = String(req.body.lessonId || '').trim();
@@ -2011,6 +2109,12 @@ app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) 
     if (lesson.is_vip && !vip && !isAdmin) {
       return res.status(403).json({ error: 'این درسنامه ویژه مشترکین VIP است.', vipRequired: true });
     }
+
+    const reservation = await reserveAiQuota(req.user, runtime, today);
+    if (!reservation.ok) {
+      return res.status(reservation.status).json({ error: reservation.error });
+    }
+    quotaReserved = reservation.reserved;
 
     const maxAllowedCount = isAdmin ? 10 : 5;
     const count = Math.max(1, Math.min(maxAllowedCount, Number(req.body.count) || 3));
@@ -2048,15 +2152,6 @@ app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) 
       style
     });
 
-    // Record daily usage after successful generation
-    await query(
-      `INSERT INTO user_ai_usage (user_id, usage_date, generations_count, updated_at)
-       VALUES ($1, $2, 1, NOW())
-       ON CONFLICT (user_id, usage_date)
-       DO UPDATE SET generations_count = user_ai_usage.generations_count + 1, updated_at = NOW()`,
-      [req.user.id, today]
-    );
-
     res.json({
       lesson: {
         id: lesson.id,
@@ -2071,6 +2166,9 @@ app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) 
       engineInfo: isAdmin ? result.engineInfo : { mode: 'managed' }
     });
   } catch (err) {
+    if (quotaReserved && (!err.status || err.status >= 500)) {
+      await releaseAiQuotaReservation(req.user.id, today).catch(() => {});
+    }
     res.status(err.status || 500).json({ error: err.message || 'خطا در تولید سوالات هوشمند.' });
   }
 });
@@ -2153,33 +2251,16 @@ app.post('/api/admin/ai/save-generated', requireAdmin, async (req, res) => {
 
 // ================= AI Clinical Study Capsule Generator (Cycle 54 — 1406) =================
 app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) => {
+  const today = getTehranDateString();
+  let quotaReserved = false;
   try {
     const aiConfig = await loadAiConfig();
     const runtime = getAiRuntimeStatus(aiConfig);
     const isAdmin = req.user.role === 'admin';
-    const vip = isUserVip(req.user);
 
-    if (!isAdmin) {
-      if (runtime.userAccess === 'admin_only') {
-        return res.status(403).json({ error: 'تولید هوشمند کپسول درسی در حال حاضر فقط برای مدیران سیستم فعال است.' });
-      }
-      if (runtime.userAccess === 'vip' && !vip) {
-        return res.status(403).json({ error: 'تولید هوشمند کپسول درسی ویژه مشترکین VIP است.', vipRequired: true });
-      }
-    }
-
-    const today = getTehranDateString();
-    if (!isAdmin) {
-      const usageRes = await query(
-        'SELECT generations_count FROM user_ai_usage WHERE user_id = $1 AND usage_date = $2',
-        [req.user.id, today]
-      );
-      const usedToday = usageRes.rows[0]?.generations_count || 0;
-      if (usedToday >= runtime.dailyUserQuota) {
-        return res.status(429).json({
-          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت تولید هوشمند) به پایان رسیده است. فردا دوباره تلاش کنید.`
-        });
-      }
+    const access = checkAiAccess(req.user, runtime, 'تولید هوشمند کپسول درسی');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: Boolean(access.vipRequired) });
     }
 
     const subjectId = String(req.body.subjectId || '').trim();
@@ -2206,6 +2287,12 @@ app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) =>
       return res.status(400).json({ error: 'کد درس انتخاب‌شده معتبر نیست.' });
     }
 
+    const reservation = await reserveAiQuota(req.user, runtime, today);
+    if (!reservation.ok) {
+      return res.status(reservation.status).json({ error: reservation.error });
+    }
+    quotaReserved = reservation.reserved;
+
     let candidateQuestions = [];
     if (linkPastQuestions) {
       const qRes = await query(
@@ -2231,14 +2318,6 @@ app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) =>
       candidateQuestions
     });
 
-    await query(
-      `INSERT INTO user_ai_usage (user_id, usage_date, generations_count, updated_at)
-       VALUES ($1, $2, 1, NOW())
-       ON CONFLICT (user_id, usage_date)
-       DO UPDATE SET generations_count = user_ai_usage.generations_count + 1, updated_at = NOW()`,
-      [req.user.id, today]
-    );
-
     res.json({
       capsule: result.capsule,
       rawJson: result.rawJson,
@@ -2247,6 +2326,9 @@ app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) =>
       engineInfo: isAdmin ? result.engineInfo : { mode: 'managed' }
     });
   } catch (err) {
+    if (quotaReserved && (!err.status || err.status >= 500)) {
+      await releaseAiQuotaReservation(req.user.id, today).catch(() => {});
+    }
     res.status(err.status || 500).json({ error: err.message || 'خطا در تولید کپسول درسی بالینی.' });
   }
 });
@@ -2475,8 +2557,10 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
             paymentUrl: `https://gateway.zibal.ir/start/${zData.trackId}`
           });
         }
+        await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]).catch(() => {});
         return res.status(502).json({ error: 'خطا در اتصال به درگاه زیبال: ' + (zData.message || zData.result) });
       } catch (e) {
+        await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]).catch(() => {});
         return res.status(502).json({ error: 'عدم دسترسی به سرور زیبال: ' + e.message });
       }
     }
@@ -2504,8 +2588,10 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
             paymentUrl: `https://www.zarinpal.com/pg/StartPay/${zpData.data.authority}`
           });
         }
+        await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]).catch(() => {});
         return res.status(502).json({ error: 'خطا در اتصال به درگاه زرین‌پال.' });
       } catch (e) {
+        await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]).catch(() => {});
         return res.status(502).json({ error: 'عدم دسترسی به زرین‌پال: ' + e.message });
       }
     }
@@ -2572,10 +2658,10 @@ app.post('/api/payment/sandbox-complete', paymentLimiter, requireAuth, async (re
   }
 });
 
-// Callback زیبال (با قفل تراکنش، چک مبلغ و جلوگیری از شارژ تکراری)
+// Callback زیبال (با قفل تراکنش، چک مبلغ، انطباق شناسه و جلوگیری از شارژ تکراری)
 app.get('/api/payment/callback/zibal', async (req, res) => {
   const { orderId, trackId, success } = req.query;
-  if (!orderId || String(success) !== '1') {
+  if (!orderId || !trackId || String(success) !== '1') {
     if (orderId) await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [String(orderId)]).catch(() => {});
     return res.redirect('/?payment=failed');
   }
@@ -2585,7 +2671,12 @@ app.get('/api/payment/callback/zibal', async (req, res) => {
     const payment = pCheck.rows[0];
     if (!payment) return res.redirect('/?payment=failed');
     if (payment.status === 'paid') return res.redirect(`/?payment=success&ref=${encodeURIComponent(payment.ref_id || '')}`);
-    if (payment.track_id && String(payment.track_id) !== String(trackId)) {
+    if (
+      payment.status !== 'pending' ||
+      payment.gateway !== 'zibal' ||
+      !payment.track_id ||
+      String(payment.track_id) !== String(trackId)
+    ) {
       return res.redirect('/?payment=failed');
     }
 
@@ -2597,17 +2688,30 @@ app.get('/api/payment/callback/zibal', async (req, res) => {
     const vData = await vResp.json();
 
     const expectedRial = payment.amount_toman * 10;
-    const amountOk = vData.amount === undefined || Number(vData.amount) === expectedRial;
+    const amountOk = vData.amount !== undefined && vData.amount !== null && Number(vData.amount) === expectedRial;
+    const orderOk = !vData.orderId || String(vData.orderId) === String(payment.id);
 
-    if ((vData.result === 100 || vData.result === 201) && amountOk) {
+    if (vData.result === 100 && amountOk && orderOk) {
       const refId = String(vData.refNumber || trackId);
-      await withTransaction(async (client) => {
-        const lock = await client.query('SELECT status, user_id, days FROM payments WHERE id = $1 FOR UPDATE', [payment.id]);
-        if (lock.rows[0]?.status !== 'pending') return;
+      const settled = await withTransaction(async (client) => {
+        const lock = await client.query(
+          'SELECT status, gateway, track_id, ref_id, user_id, days FROM payments WHERE id = $1 FOR UPDATE',
+          [payment.id]
+        );
+        const locked = lock.rows[0];
+        if (!locked) return { ok: false };
+        if (locked.status === 'paid') return { ok: true, refId: locked.ref_id || refId };
+        if (locked.status !== 'pending' || locked.gateway !== 'zibal' || String(locked.track_id || '') !== String(trackId)) {
+          return { ok: false };
+        }
         await client.query(`UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW() WHERE id = $2`, [refId, payment.id]);
-        await activateUserSubscriptionTx(client, lock.rows[0].user_id, lock.rows[0].days);
+        await activateUserSubscriptionTx(client, locked.user_id, locked.days);
+        return { ok: true, refId };
       });
-      return res.redirect(`/?payment=success&ref=${encodeURIComponent(refId)}`);
+      if (settled.ok) {
+        return res.redirect(`/?payment=success&ref=${encodeURIComponent(settled.refId)}`);
+      }
+      return res.redirect('/?payment=failed');
     }
   } catch (e) {
     console.error('Zibal verify error:', e.message);
@@ -2616,7 +2720,7 @@ app.get('/api/payment/callback/zibal', async (req, res) => {
   res.redirect('/?payment=failed');
 });
 
-// Callback زرین‌پال v4 (جدید و کامل در نسخه ۲.۰)
+// Callback زرین‌پال v4 (با قفل تراکنش، انطباق authority و جلوگیری از شارژ تکراری)
 app.get('/api/payment/callback/zarinpal', async (req, res) => {
   const { orderId, Authority, Status } = req.query;
   if (!orderId || String(Status) !== 'OK' || !Authority) {
@@ -2629,7 +2733,12 @@ app.get('/api/payment/callback/zarinpal', async (req, res) => {
     const payment = pCheck.rows[0];
     if (!payment) return res.redirect('/?payment=failed');
     if (payment.status === 'paid') return res.redirect(`/?payment=success&ref=${encodeURIComponent(payment.ref_id || '')}`);
-    if (payment.authority && String(payment.authority) !== String(Authority)) {
+    if (
+      payment.status !== 'pending' ||
+      payment.gateway !== 'zarinpal' ||
+      !payment.authority ||
+      String(payment.authority) !== String(Authority)
+    ) {
       return res.redirect('/?payment=failed');
     }
 
@@ -2645,15 +2754,27 @@ app.get('/api/payment/callback/zarinpal', async (req, res) => {
     const vData = await vResp.json();
     const code = vData?.data?.code;
 
-    if (code === 100 || code === 101) {
+    if (code === 100) {
       const refId = String(vData.data.ref_id || Authority);
-      await withTransaction(async (client) => {
-        const lock = await client.query('SELECT status, user_id, days FROM payments WHERE id = $1 FOR UPDATE', [payment.id]);
-        if (lock.rows[0]?.status !== 'pending') return;
+      const settled = await withTransaction(async (client) => {
+        const lock = await client.query(
+          'SELECT status, gateway, authority, ref_id, user_id, days FROM payments WHERE id = $1 FOR UPDATE',
+          [payment.id]
+        );
+        const locked = lock.rows[0];
+        if (!locked) return { ok: false };
+        if (locked.status === 'paid') return { ok: true, refId: locked.ref_id || refId };
+        if (locked.status !== 'pending' || locked.gateway !== 'zarinpal' || String(locked.authority || '') !== String(Authority)) {
+          return { ok: false };
+        }
         await client.query(`UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW() WHERE id = $2`, [refId, payment.id]);
-        await activateUserSubscriptionTx(client, lock.rows[0].user_id, lock.rows[0].days);
+        await activateUserSubscriptionTx(client, locked.user_id, locked.days);
+        return { ok: true, refId };
       });
-      return res.redirect(`/?payment=success&ref=${encodeURIComponent(refId)}`);
+      if (settled.ok) {
+        return res.redirect(`/?payment=success&ref=${encodeURIComponent(settled.refId)}`);
+      }
+      return res.redirect('/?payment=failed');
     }
   } catch (e) {
     console.error('Zarinpal verify error:', e.message);
