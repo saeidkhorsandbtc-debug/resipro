@@ -2947,6 +2947,7 @@ function renderAdminSettingsTab(d) {
           <div>
             <code dir="ltr" style="font-weight:900;color:var(--amber-text);">${esc(c.code)}</code>
             <span class="tag tag-free" style="margin-right:6px;">${faNum(c.percent)}٪</span>
+            <span style="font-size:0.68rem;color:var(--text-muted);margin-right:6px;">مصرف: ${faNum(c.usedCount || 0)}${c.maxUses ? `/${faNum(c.maxUses)}` : ''}</span>
             <div style="font-size:0.69rem;color:var(--text-muted);">${esc(c.label)}</div>
           </div>
           <button class="icon-btn small" style="color:var(--rose-text);" data-del-coupon="${esc(c.code)}"><span class="material-symbols-rounded" style="font-size:16px;">delete</span></button>
@@ -3026,7 +3027,10 @@ function renderAdminSettingsTab(d) {
     openSheet('ساخت کد تخفیف جدید', `
       <form id="newCouponForm">
         <div class="form-group"><label class="form-label">کد تخفیف (انگلیسی)</label><input class="form-input" name="code" dir="ltr" placeholder="مثلاً: RESI100" required /></div>
-        <div class="form-group"><label class="form-label">درصد تخفیف (۱ تا ۱۰۰)</label><input class="form-input" name="percent" type="number" min="1" max="100" value="25" required /></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <div class="form-group"><label class="form-label">درصد تخفیف (۱ تا ۱۰۰)</label><input class="form-input" name="percent" type="number" min="1" max="100" value="25" required /></div>
+          <div class="form-group"><label class="form-label">سقف کل مصرف (اختیاری)</label><input class="form-input" name="maxUses" type="number" min="1" placeholder="مثلاً: 50 (خالی = نامحدود)" /></div>
+        </div>
         <div class="form-group"><label class="form-label">توضیح کوتاه</label><input class="form-input" name="label" value="تخفیف کمپین ویژه" /></div>
         <button type="submit" class="btn btn-emerald btn-full">ثبت کد تخفیف</button>
       </form>
@@ -3034,8 +3038,10 @@ function renderAdminSettingsTab(d) {
     $('#newCouponForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
+      const rawMaxUses = String(fd.get('maxUses') || '').trim();
+      const maxUses = rawMaxUses ? Number(rawMaxUses) : null;
       try {
-        const res = await api('/api/admin/coupons', { method: 'POST', body: JSON.stringify({ code: fd.get('code'), percent: Number(fd.get('percent')), label: fd.get('label') }) });
+        const res = await api('/api/admin/coupons', { method: 'POST', body: JSON.stringify({ code: fd.get('code'), percent: Number(fd.get('percent')), label: fd.get('label'), maxUses }) });
         closeSheet();
         showToast(res.message, 'success');
         renderAdmin();
@@ -3195,7 +3201,10 @@ function parseCsvRfc4180(text) {
   for (let r = 1; r < rows.length; r++) {
     if (rows[r].every(c => !String(c || '').trim())) continue;
     const obj = {};
-    headers.forEach((h, idx) => { obj[h] = (rows[r][idx] || '').trim(); });
+    headers.forEach((h, idx) => {
+      if (!h) return;
+      obj[h] = (rows[r][idx] || '').trim();
+    });
     out.push(obj);
   }
   return out;

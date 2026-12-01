@@ -256,11 +256,31 @@
     return { ok: true, items, notices, error: null };
   }
 
+  function buildLowerKeyMap(obj) {
+    const map = {};
+    for (const prop of Object.keys(obj)) {
+      const val = obj[prop];
+      if (val === undefined || val === null || val === '') continue;
+      const lower = String(prop).trim().toLowerCase();
+      if (lower && !Object.prototype.hasOwnProperty.call(map, lower)) {
+        map[lower] = { prop, val };
+      }
+    }
+    return map;
+  }
+
   function pickField(obj, keys) {
     if (!obj || typeof obj !== 'object') return { value: undefined, key: null };
     for (const k of keys) {
       if (Object.prototype.hasOwnProperty.call(obj, k) && obj[k] !== undefined && obj[k] !== null && obj[k] !== '') {
         return { value: obj[k], key: k };
+      }
+    }
+    const lowerMap = buildLowerKeyMap(obj);
+    for (const k of keys) {
+      const hit = lowerMap[String(k).trim().toLowerCase()];
+      if (hit) {
+        return { value: hit.val, key: hit.prop };
       }
     }
     return { value: undefined, key: null };
@@ -335,9 +355,10 @@
       ['گزینه۱', 'گزینه۲', 'گزینه۳', 'گزینه۴']
     ];
     for (const set of flatSets) {
-      if (set.some((k) => raw[k] !== undefined && raw[k] !== null && String(raw[k]).trim() !== '')) {
+      const vals = set.map((k) => pickField(raw, [k]).value);
+      if (vals.some((v) => v !== undefined && v !== null && String(v).trim() !== '')) {
         return {
-          options: set.map((k) => extractOptionText(raw[k])),
+          options: vals.map((v) => extractOptionText(v)),
           source: `flat:${set[0]}`
         };
       }
@@ -353,16 +374,14 @@
       'correctAnswer', 'correct_answer', 'answerIndex', 'answer_index',
       'answer', 'correct', 'key', 'پاسخ', 'پاسخ_صحیح', 'گزینه_صحیح', 'کلید'
     ];
-    for (const k of keys) {
-      if (Object.prototype.hasOwnProperty.call(raw, k) && raw[k] !== undefined && raw[k] !== null && raw[k] !== '') {
-        return { value: raw[k], key: k, oneBasedArray: false };
-      }
+    const direct = pickField(raw, keys);
+    if (direct.value !== undefined) {
+      return { value: direct.value, key: direct.key, oneBasedArray: false };
     }
     const arrayKeys = ['correct_options', 'correctOptions', 'correct_answers', 'correctAnswers'];
-    for (const k of arrayKeys) {
-      if (Array.isArray(raw[k]) && raw[k].length > 0 && raw[k][0] !== undefined && raw[k][0] !== null && raw[k][0] !== '') {
-        return { value: raw[k][0], key: k, oneBasedArray: true };
-      }
+    const arrPicked = pickField(raw, arrayKeys);
+    if (Array.isArray(arrPicked.value) && arrPicked.value.length > 0 && arrPicked.value[0] !== undefined && arrPicked.value[0] !== null && arrPicked.value[0] !== '') {
+      return { value: arrPicked.value[0], key: arrPicked.key, oneBasedArray: true };
     }
     return { value: undefined, key: null, oneBasedArray: false };
   }

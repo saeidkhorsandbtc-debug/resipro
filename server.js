@@ -43,7 +43,15 @@ app.set('trust proxy', 1);
 
 const PORT = process.env.PORT || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
-const JWT_SECRET = process.env.JWT_SECRET || (IS_PROD ? crypto.randomBytes(32).toString('hex') : 'resipro-v2-dev-secret-key');
+const ENV_JWT_SECRET = String(process.env.JWT_SECRET || '').trim();
+if (IS_PROD && !ENV_JWT_SECRET) {
+  console.error('❌ FATAL: JWT_SECRET environment variable must be set in production.');
+  process.exit(1);
+}
+if (IS_PROD && ENV_JWT_SECRET.length < 32) {
+  console.warn('⚠️ WARNING: JWT_SECRET in production should be at least 32 characters long.');
+}
+const JWT_SECRET = ENV_JWT_SECRET || 'resipro-v2-dev-secret-key';
 const PAYMENT_MODE = (process.env.PAYMENT_MODE || 'sandbox').toLowerCase();
 const DEMO_MODE = process.env.ENABLE_DEMO_ACCOUNTS === 'true' || !IS_PROD;
 
@@ -245,12 +253,54 @@ async function getUserStats(userId) {
 }
 
 // ================= Middleware =================
+const allowedCorsOrigins = new Set();
+const rawCorsOrigin = String(process.env.CORS_ORIGIN || '').trim();
+const allowWildcardCors = rawCorsOrigin === '*';
+if (rawCorsOrigin && !allowWildcardCors) {
+  for (const entry of rawCorsOrigin.split(',')) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    try { allowedCorsOrigins.add(new URL(trimmed).origin); }
+    catch { allowedCorsOrigins.add(trimmed.replace(/\/+$/, '')); }
+  }
+}
+if (process.env.BASE_URL) {
+  try { allowedCorsOrigins.add(new URL(process.env.BASE_URL).origin); } catch {}
+}
+if (IS_PROD && allowWildcardCors) {
+  console.warn('⚠️ CORS_ORIGIN=* در محیط production توصیه نمی‌شود.');
+}
+
+const useUpgradeInsecure = IS_PROD && String(process.env.BASE_URL || '').trim().startsWith('https://');
 app.use(helmet({
-  contentSecurityPolicy: false,
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      scriptSrcAttr: ["'unsafe-inline'"],
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+      fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
+      imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+      connectSrc: ["'self'"],
+      objectSrc: ["'none'"],
+      frameAncestors: ["'self'"],
+      baseUri: ["'self'"],
+      formAction: ["'self'"],
+      upgradeInsecureRequests: useUpgradeInsecure ? [] : null
+    }
+  },
   crossOriginEmbedderPolicy: false
 }));
 app.use(compression());
-app.use(cors());
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || allowWildcardCors) return callback(null, true);
+    if (allowedCorsOrigins.size > 0) {
+      return callback(null, allowedCorsOrigins.has(origin));
+    }
+    return callback(null, !IS_PROD);
+  }
+}));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.static(path.join(__dirname, 'public'), {
   maxAge: '1h',
@@ -2595,14 +2645,80 @@ async function activateUserSubscriptionTx(client, userId, days) {
   return upd.rows[0];
 }
 
-app.post('/api/payment/coupon', paymentLimiter, async (req, res) => {
+async function validateCouponForUser(couponCode, userId) {
+  const code = String(couponCode || '').trim().toUpperCase();
+  if (!code) return null;
+  const { rows } = await query(
+    'SELECT code, percent, label, max_uses, used_count FROM coupons WHERE UPPER(code) = $1 AND active = TRUE',
+    [code]
+  );
+  const coupon = rows[0];
+  if (!coupon) {
+    const err = new Error('کد تخفیف نامعتبر یا منقضی است.');
+    err.status = 404;
+    throw err;
+  }
+  if (coupon.max_uses !== null && Number(coupon.used_count || 0) >= Number(coupon.max_uses)) {
+    const err = new Error('ظرفیت استفاده از این کد تخفیف به پایان رسیده است.');
+    err.status = 400;
+    throw err;
+  }
+  if (userId) {
+    const red = await query(
+      'SELECT 1 FROM coupon_redemptions WHERE UPPER(coupon_code) = $1 AND user_id = $2',
+      [coupon.code.toUpperCase(), userId]
+    );
+    if (red.rows.length > 0) {
+      const err = new Error('شما قبلاً از این کد تخفیف استفاده کرده‌اید.');
+      err.status = 409;
+      throw err;
+    }
+  }
+  return coupon;
+}
+
+async function recordCouponUsageTx(client, couponCode, userId, orderId, { strict = true } = {}) {
+  if (!couponCode) return;
+  const code = String(couponCode).trim().toUpperCase();
+  const insRed = await client.query(
+    `INSERT INTO coupon_redemptions (coupon_code, user_id, order_id)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (coupon_code, user_id) DO NOTHING
+     RETURNING coupon_code`,
+    [code, userId, orderId]
+  );
+  if (insRed.rows.length === 0) {
+    if (strict) {
+      const err = new Error('شما قبلاً از این کد تخفیف استفاده کرده‌اید.');
+      err.status = 409;
+      throw err;
+    }
+    return;
+  }
+  if (strict) {
+    const upd = await client.query(
+      `UPDATE coupons SET used_count = used_count + 1
+       WHERE UPPER(code) = $1 AND active = TRUE AND (max_uses IS NULL OR used_count < max_uses)
+       RETURNING code`,
+      [code]
+    );
+    if (upd.rows.length === 0) {
+      const err = new Error('ظرفیت استفاده از این کد تخفیف به پایان رسیده است.');
+      err.status = 400;
+      throw err;
+    }
+  } else {
+    await client.query(`UPDATE coupons SET used_count = used_count + 1 WHERE UPPER(code) = $1`, [code]);
+  }
+}
+
+app.post('/api/payment/coupon', paymentLimiter, optionalAuth, async (req, res) => {
   try {
-    const code = String(req.body.code || '').trim().toUpperCase();
-    const { rows } = await query('SELECT code, percent, label FROM coupons WHERE UPPER(code) = $1 AND active = TRUE', [code]);
-    if (!rows[0]) return res.status(404).json({ error: 'کد تخفیف نامعتبر یا منقضی است.' });
-    res.json({ coupon: rows[0] });
-  } catch {
-    res.status(500).json({ error: 'خطا در بررسی کد تخفیف.' });
+    const coupon = await validateCouponForUser(req.body.code, req.user?.id || null);
+    if (!coupon) return res.status(400).json({ error: 'لطفاً کد تخفیف را وارد کنید.' });
+    res.json({ coupon: { code: coupon.code, percent: coupon.percent, label: coupon.label } });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message || 'خطا در بررسی کد تخفیف.' });
   }
 });
 
@@ -2615,15 +2731,10 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
 
     let discountPercent = 0;
     let appliedCoupon = null;
-    if (couponCode) {
-      const cRes = await query(
-        'SELECT code, percent FROM coupons WHERE UPPER(code) = $1 AND active = TRUE',
-        [String(couponCode).trim().toUpperCase()]
-      );
-      if (cRes.rows[0]) {
-        discountPercent = cRes.rows[0].percent;
-        appliedCoupon = cRes.rows[0].code;
-      }
+    if (couponCode && String(couponCode).trim()) {
+      const validCoupon = await validateCouponForUser(couponCode, req.user.id);
+      discountPercent = validCoupon.percent;
+      appliedCoupon = validCoupon.code;
     }
 
     const finalAmountToman = Math.max(0, Math.round((plan.price * (100 - discountPercent)) / 100));
@@ -2633,6 +2744,9 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
     if (finalAmountToman === 0) {
       const refId = 'FREE-' + crypto.randomBytes(4).toString('hex').toUpperCase();
       const updatedUser = await withTransaction(async (client) => {
+        if (appliedCoupon) {
+          await recordCouponUsageTx(client, appliedCoupon, req.user.id, orderId, { strict: true });
+        }
         await client.query(`
           INSERT INTO payments (id, user_id, user_name, user_phone, plan_id, plan_title, days, original_price, discount_percent, coupon_code, amount_toman, gateway, status, ref_id, paid_at)
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,'coupon','paid',$11,NOW())
@@ -2728,8 +2842,8 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
       days: plan.days
     });
   } catch (err) {
-    console.error('Payment initiate error:', err);
-    res.status(500).json({ error: 'خطا در ایجاد سفارش پرداخت.' });
+    if (!err.status) console.error('Payment initiate error:', err);
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'خطا در ایجاد سفارش پرداخت.' });
   }
 });
 
@@ -2760,6 +2874,9 @@ app.post('/api/payment/sandbox-complete', paymentLimiter, requireAuth, async (re
       }
 
       const refId = 'SBX-' + Math.floor(10000000 + Math.random() * 90000000);
+      if (payment.coupon_code) {
+        await recordCouponUsageTx(client, payment.coupon_code, req.user.id, payment.id, { strict: true });
+      }
       await client.query(
         `UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW() WHERE id = $2`,
         [refId, payment.id]
@@ -2817,7 +2934,7 @@ app.get('/api/payment/callback/zibal', async (req, res) => {
       const refId = String(vData.refNumber || trackId);
       const settled = await withTransaction(async (client) => {
         const lock = await client.query(
-          'SELECT status, gateway, track_id, ref_id, user_id, days FROM payments WHERE id = $1 FOR UPDATE',
+          'SELECT status, gateway, track_id, ref_id, user_id, days, coupon_code FROM payments WHERE id = $1 FOR UPDATE',
           [payment.id]
         );
         const locked = lock.rows[0];
@@ -2825,6 +2942,9 @@ app.get('/api/payment/callback/zibal', async (req, res) => {
         if (locked.status === 'paid') return { ok: true, refId: locked.ref_id || refId };
         if (locked.status !== 'pending' || locked.gateway !== 'zibal' || String(locked.track_id || '') !== String(trackId)) {
           return { ok: false };
+        }
+        if (locked.coupon_code) {
+          await recordCouponUsageTx(client, locked.coupon_code, locked.user_id, payment.id, { strict: false });
         }
         await client.query(`UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW() WHERE id = $2`, [refId, payment.id]);
         await activateUserSubscriptionTx(client, locked.user_id, locked.days);
@@ -2880,7 +3000,7 @@ app.get('/api/payment/callback/zarinpal', async (req, res) => {
       const refId = String(vData.data.ref_id || Authority);
       const settled = await withTransaction(async (client) => {
         const lock = await client.query(
-          'SELECT status, gateway, authority, ref_id, user_id, days FROM payments WHERE id = $1 FOR UPDATE',
+          'SELECT status, gateway, authority, ref_id, user_id, days, coupon_code FROM payments WHERE id = $1 FOR UPDATE',
           [payment.id]
         );
         const locked = lock.rows[0];
@@ -2888,6 +3008,9 @@ app.get('/api/payment/callback/zarinpal', async (req, res) => {
         if (locked.status === 'paid') return { ok: true, refId: locked.ref_id || refId };
         if (locked.status !== 'pending' || locked.gateway !== 'zarinpal' || String(locked.authority || '') !== String(Authority)) {
           return { ok: false };
+        }
+        if (locked.coupon_code) {
+          await recordCouponUsageTx(client, locked.coupon_code, locked.user_id, payment.id, { strict: false });
         }
         await client.query(`UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW() WHERE id = $2`, [refId, payment.id]);
         await activateUserSubscriptionTx(client, locked.user_id, locked.days);
@@ -2949,7 +3072,7 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
         code: c.code, label: c.label, maxUses: c.max_uses, usedCount: c.used_count, active: c.active
       })),
       coupons: couponsRes.rows.map(c => ({
-        code: c.code, percent: c.percent, label: c.label, active: c.active
+        code: c.code, percent: c.percent, label: c.label, maxUses: c.max_uses, usedCount: c.used_count || 0, active: c.active
       })),
       recentPayments: recentPay.rows.map(p => ({
         id: p.id, userName: p.user_name, userPhone: p.user_phone, planTitle: p.plan_title,
@@ -3556,8 +3679,13 @@ app.post('/api/admin/codes', requireAdmin, async (req, res) => {
 });
 
 app.delete('/api/admin/codes/:code', requireAdmin, async (req, res) => {
-  await query('DELETE FROM admin_codes WHERE code = $1', [req.params.code]);
-  res.json({ message: 'کد ادمین حذف شد.' });
+  try {
+    const r = await query('DELETE FROM admin_codes WHERE code = $1 RETURNING code', [req.params.code]);
+    if (r.rows.length === 0) return res.status(404).json({ error: 'کد ادمین یافت نشد.' });
+    res.json({ message: 'کد ادمین حذف شد.' });
+  } catch {
+    res.status(500).json({ error: 'خطا در حذف کد ادمین.' });
+  }
 });
 
 // مدیریت کدهای تخفیف
@@ -3566,14 +3694,18 @@ app.post('/api/admin/coupons', requireAdmin, async (req, res) => {
     const code = String(req.body.code || '').trim().toUpperCase();
     const percent = Math.min(100, Math.max(1, Number(req.body.percent) || 15));
     const label = String(req.body.label || 'کد تخفیف ویژه').trim();
+    const rawMax = req.body.maxUses;
+    const maxUses = rawMax !== undefined && rawMax !== null && String(rawMax).trim() !== ''
+      ? Math.max(1, Math.min(100000, parseInt(rawMax, 10) || 1))
+      : null;
     if (!code) return res.status(400).json({ error: 'کد تخفیف را وارد کنید.' });
 
     const { rows } = await query(`
-      INSERT INTO coupons (code, percent, label, active)
-      VALUES ($1,$2,$3,TRUE)
-      ON CONFLICT (code) DO UPDATE SET percent = EXCLUDED.percent, label = EXCLUDED.label, active = TRUE
+      INSERT INTO coupons (code, percent, label, max_uses, used_count, active)
+      VALUES ($1,$2,$3,$4,0,TRUE)
+      ON CONFLICT (code) DO UPDATE SET percent = EXCLUDED.percent, label = EXCLUDED.label, max_uses = EXCLUDED.max_uses, active = TRUE
       RETURNING *
-    `, [code, percent, label]);
+    `, [code, percent, label, maxUses]);
     res.status(201).json({ coupon: rows[0], message: `کد تخفیف ${code} (${percent}٪) فعال شد.` });
   } catch {
     res.status(500).json({ error: 'خطا در ثبت کد تخفیف.' });
@@ -3581,20 +3713,36 @@ app.post('/api/admin/coupons', requireAdmin, async (req, res) => {
 });
 
 app.delete('/api/admin/coupons/:code', requireAdmin, async (req, res) => {
-  await query('DELETE FROM coupons WHERE code = $1', [req.params.code]);
-  res.json({ message: 'کد تخفیف حذف شد.' });
+  try {
+    const r = await query('DELETE FROM coupons WHERE UPPER(code) = UPPER($1) RETURNING code', [req.params.code]);
+    if (r.rows.length === 0) return res.status(404).json({ error: 'کد تخفیف یافت نشد.' });
+    res.json({ message: 'کد تخفیف حذف شد.' });
+  } catch {
+    res.status(500).json({ error: 'خطا در حذف کد تخفیف.' });
+  }
 });
 
 // تنظیمات تاریخ آزمون و متادیتا از پنل مدیریت
 app.patch('/api/admin/meta', requireAdmin, async (req, res) => {
   try {
+    let nextExamDate;
+    if (req.body.examDate !== undefined) {
+      const trimmedDate = String(req.body.examDate || '').trim();
+      const parsedTs = Date.parse(trimmedDate);
+      if (!trimmedDate || !Number.isFinite(parsedTs)) {
+        return res.status(400).json({ error: 'فرمت تاریخ آزمون نامعتبر است (فرمت معتبر ISO مانند 2027-05-06T08:00:00+03:30 ارسال کنید).' });
+      }
+      nextExamDate = trimmedDate;
+    }
+
     const cur = await query(`SELECT value FROM app_meta WHERE key = 'main'`);
     const oldMeta = cur.rows[0]?.value || {};
+    const parsedCycle = req.body.examCycle !== undefined ? Number(req.body.examCycle) : NaN;
     const nextMeta = {
       ...oldMeta,
       version: '2.0.0',
-      examCycle: Number(req.body.examCycle) || oldMeta.examCycle || 54,
-      examDate: req.body.examDate ? String(req.body.examDate).trim() : oldMeta.examDate,
+      examCycle: Number.isInteger(parsedCycle) && parsedCycle >= 1 ? parsedCycle : (oldMeta.examCycle || 54),
+      examDate: nextExamDate ?? oldMeta.examDate,
       appName: req.body.appName ? String(req.body.appName).trim() : (oldMeta.appName || 'رزیدنت‌پرو ۵۴')
     };
     await query(
@@ -3660,6 +3808,11 @@ app.post('/api/admin/ai-config/test', aiLimiter, requireAdmin, async (req, res) 
   } catch (err) {
     res.status(err.status || 502).json({ ok: false, error: err.message || 'تست اتصال ناموفق بود.' });
   }
+});
+
+// 404 JSON برای مسیرهای نامعتبر API پیش از SPA fallback
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'مسیر API یافت نشد.' });
 });
 
 // Fallback SPA
