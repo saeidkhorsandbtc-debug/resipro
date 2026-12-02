@@ -321,12 +321,17 @@ app.use(express.static(path.join(__dirname, 'public'), {
       filePath.endsWith('sw.js') ||
       filePath.endsWith('.html') ||
       filePath.endsWith('.js') ||
+      filePath.endsWith('.mjs') ||
       filePath.endsWith('.css') ||
       filePath.endsWith('manifest.json')
     ) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     }
   }
+}));
+app.use('/vendor/three', express.static(path.join(__dirname, 'node_modules/three/build'), {
+  maxAge: '7d',
+  immutable: true
 }));
 
 const authLimiter = rateLimit({

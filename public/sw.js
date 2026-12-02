@@ -1,13 +1,16 @@
-const CACHE_NAME = 'resipro-v13-cache';
+const CACHE_NAME = 'resipro-v14-cache';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
-  '/styles.css?v=4.8',
-  '/icons.js?v=4.8',
-  '/syllabus-engine.js?v=4.8',
-  '/question-importer.js?v=4.8',
-  '/app.js?v=4.8',
-  '/features.js?v=4.8',
+  '/styles.css?v=4.9',
+  '/icons.js?v=4.9',
+  '/syllabus-engine.js?v=4.9',
+  '/question-importer.js?v=4.9',
+  '/medical-3d.mjs?v=4.9',
+  '/vendor/three/three.module.js',
+  '/vendor/three/three.core.js',
+  '/app.js?v=4.9',
+  '/features.js?v=4.9',
   '/assets/aistudio/syllabus_cycle54_58ed0ca4.json',
   '/manifest.json',
   '/icon.svg',

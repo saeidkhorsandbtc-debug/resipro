@@ -10,7 +10,7 @@
     "start": "node server.js",
     "dev": "node server.js",
     "build": "node --check server.js && node --check db/pool.js && node --check db/schema.js && node --check data/seed.js && node --check data/features-seed.js && node --check lib/analytics-engine.js && node --check lib/ai-question-engine.js && node --check public/question-importer.js",
-    "lint": "node --check server.js && node --check db/pool.js && node --check db/schema.js && node --check data/seed.js && node --check data/features-seed.js && node --check lib/analytics-engine.js && node --check lib/ai-question-engine.js && node --check public/question-importer.js && node --check public/icons.js && node --check public/app.js && node --check public/features.js"
+    "lint": "node --check server.js && node --check db/pool.js && node --check db/schema.js && node --check data/seed.js && node --check data/features-seed.js && node --check lib/analytics-engine.js && node --check lib/ai-question-engine.js && node --check public/question-importer.js && node --check public/icons.js && node --check public/medical-3d.mjs && node --check public/app.js && node --check public/features.js"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",
@@ -23,6 +23,7 @@
     "express-rate-limit": "^7.4.1",
     "helmet": "^7.1.0",
     "jsonwebtoken": "^9.0.2",
-    "pg": "^8.13.1"
+    "pg": "^8.13.1",
+    "three": "^0.187.0"
   }
 }

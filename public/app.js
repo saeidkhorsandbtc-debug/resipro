@@ -354,6 +354,7 @@ function applyMotionSetting(enabled, { silent = false, persist = true } = {}) {
   });
 
   LiveTileEngine.sync();
+  window.Medical3D?.setMotionEnabled(state.motionEnabled);
   if (!silent) {
     showToast(
       state.motionEnabled
@@ -482,6 +483,7 @@ function applyTheme(theme) {
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-checked', active ? 'true' : 'false');
   });
+  window.Medical3D?.setTheme(safe);
 }
 
 function applyReadingFontSize(sizePx) {
@@ -666,6 +668,7 @@ function navigate(viewName, { pushHistory = true } = {}) {
   updateHeaderAndNav();
   renderCurrentView();
   LiveTileEngine.sync();
+  window.Medical3D?.setView(viewName);
 }
 
 $('#topBackBtn').addEventListener('click', () => {
@@ -902,7 +905,7 @@ function renderHome() {
       faces: [
         `
           <div class="metro-head-row">
-            <div class="metro-icon-badge tone-rose">${renderIconSafe('review-boxes', { size: 24 })}</div>
+            <div class="metro-icon-badge tone-rose has-3d-slot" data-3d-icon="fsrs" data-3d-tone="rose">${renderIconSafe('review-boxes', { size: 24 })}</div>
             <span class="metro-kicker rose tabular-nums">${faNum(m.dueReviewCount)} کارت FSRS</span>
           </div>
           <div>
@@ -963,7 +966,7 @@ function renderHome() {
       faces: [
         `
           <div class="metro-head-row">
-            <div class="metro-icon-badge tone-accent">${renderIconSafe('specialties', { size: 22 })}</div>
+            <div class="metro-icon-badge tone-accent has-3d-slot" data-3d-icon="syllabus" data-3d-tone="accent">${renderIconSafe('specialties', { size: 22 })}</div>
             <span class="metro-kicker accent tabular-nums">۴۶۷ مبحث</span>
           </div>
           <div>
@@ -996,7 +999,7 @@ function renderHome() {
       faces: [
         `
           <div class="metro-head-row">
-            <div class="metro-icon-badge tone-violet">${renderIconSafe('builder', { size: 22 })}</div>
+            <div class="metro-icon-badge tone-violet has-3d-slot" data-3d-icon="builder" data-3d-tone="violet">${renderIconSafe('builder', { size: 22 })}</div>
             <span class="metro-kicker violet">۳ مود</span>
           </div>
           <div>
@@ -1029,7 +1032,7 @@ function renderHome() {
       faces: [
         `
           <div class="metro-head-row">
-            <div class="metro-icon-badge tone-emerald">${renderIconSafe('capsules', { size: 21 })}</div>
+            <div class="metro-icon-badge tone-emerald has-3d-slot" data-3d-icon="capsule" data-3d-tone="emerald">${renderIconSafe('capsules', { size: 21 })}</div>
             <span class="metro-kicker emerald">۱۴ درس</span>
           </div>
           <div>
@@ -1062,7 +1065,7 @@ function renderHome() {
       faces: [
         `
           <div class="metro-head-row">
-            <div class="metro-icon-badge tone-accent">${renderIconSafe('mindmaps', { size: 21 })}</div>
+            <div class="metro-icon-badge tone-accent has-3d-slot" data-3d-icon="mindmap" data-3d-tone="accent">${renderIconSafe('mindmaps', { size: 21 })}</div>
             <span class="metro-kicker accent">مایندمپ</span>
           </div>
           <div>
@@ -1095,7 +1098,7 @@ function renderHome() {
       faces: [
         `
           <div class="metro-head-row">
-            <div class="metro-icon-badge tone-violet">${renderIconSafe('exam-sim', { size: 22 })}</div>
+            <div class="metro-icon-badge tone-violet has-3d-slot" data-3d-icon="exam-sim" data-3d-tone="violet">${renderIconSafe('exam-sim', { size: 22 })}</div>
             <span class="metro-kicker mono-num">+3 / -1</span>
           </div>
           <div>
@@ -1194,7 +1197,7 @@ function renderHome() {
       faces: [
         `
           <div class="metro-head-row">
-            <div class="metro-icon-badge tone-emerald">${renderIconSafe('assistant', { size: 21 })}</div>
+            <div class="metro-icon-badge tone-emerald has-3d-slot" data-3d-icon="ai-gen" data-3d-tone="emerald">${renderIconSafe('assistant', { size: 21 })}</div>
             <span class="metro-kicker emerald">AI کنکوری</span>
           </div>
           <div>
@@ -1424,7 +1427,7 @@ function renderHome() {
         </div>
       </div>
 
-      <div class="hero-visual-slot lineart-art-frame">
+      <div class="hero-visual-slot lineart-art-frame has-3d-slot" data-3d-icon="hero-helix" data-3d-tone="accent" data-3d-hero="1">
         <div class="visual-fallback-icon">${renderIconSafe('brand-ecg', { size: 46 })}</div>
         <img src="/assets/visuals/lineart-hero.jpg" alt="تصویرسازی خطی پزشکی گوشی، نوار قلب و کتاب بالینی رزیدنت‌پرو ۵۴" referrerpolicy="no-referrer" onerror="this.style.display='none'" />
       </div>
@@ -1487,6 +1490,7 @@ function renderHome() {
 
   bindHomeDelegation();
   LiveTileEngine.sync();
+  window.Medical3D?.mountHomeSlots($('#view-home'));
 }
 
 function openNationalExamSheet() {
