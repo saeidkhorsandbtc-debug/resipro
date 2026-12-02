@@ -2498,3 +2498,1764 @@ async function renderAiGeneratorView() {
   });
 }
 
+// ================= درختواره سرفصل دوره ۵۴ (Taxonomy Tree + High-Yield + Cross-Links) =================
+const SYLLABUS_CACHE_KEY = 'resipro_syllabus_cycle54_v1';
+const SYLLABUS_STATS_CACHE_KEY = 'resipro_syllabus_stats_v1';
+
+const syllabusState = {
+  index: null,
+  loading: false,
+  error: null,
+  stats: null,
+  mode: 'tree', // 'tree' | 'high-yield'
+  selectedSubjectCode: 'INT',
+  expandedChapters: new Set(['INT::PULM']),
+  searchQuery: '',
+  weightFilter: 'all', // 'all' | 'high' | 'medium' | 'low'
+  highlightedConceptId: null
+};
+
+async function ensureSyllabusLoaded({ refreshStats = false } = {}) {
+  const engine = window.ResiProSyllabus;
+  if (!engine) throw new Error('ماژول درختواره سرفصل بارگذاری نشده است.');
+
+  if (!syllabusState.index) {
+    let raw = null;
+    try {
+      const res = await fetch(engine.SYLLABUS_ASSET_URL, { cache: 'default' });
+      if (res.ok) {
+        raw = await res.json();
+        try { localStorage.setItem(SYLLABUS_CACHE_KEY, JSON.stringify(raw)); } catch {}
+      }
+    } catch {}
+
+    if (!raw) {
+      try {
+        const cached = localStorage.getItem(SYLLABUS_CACHE_KEY);
+        if (cached) raw = JSON.parse(cached);
+      } catch {}
+    }
+
+    if (!raw) throw new Error('فایل سرفصل دوره ۵۴ در دسترس نیست (آفلاین).');
+    syllabusState.index = engine.createSyllabusIndex(raw);
+    const firstSubj = syllabusState.index.subjects[0];
+    if (firstSubj) {
+      syllabusState.selectedSubjectCode = firstSubj.subject_code;
+      if (firstSubj.chapters[0]) {
+        syllabusState.expandedChapters.add(`${firstSubj.subject_code}::${firstSubj.chapters[0].chapter_code}`);
+      }
+    }
+  }
+
+  if (!syllabusState.stats || refreshStats) {
+    try {
+      const statsData = await api('/api/syllabus/stats');
+      syllabusState.stats = statsData;
+      try { localStorage.setItem(SYLLABUS_STATS_CACHE_KEY, JSON.stringify(statsData)); } catch {}
+    } catch {
+      if (!syllabusState.stats) {
+        try {
+          const cachedStats = localStorage.getItem(SYLLABUS_STATS_CACHE_KEY);
+          if (cachedStats) syllabusState.stats = JSON.parse(cachedStats);
+        } catch {}
+      }
+    }
+  }
+
+  return syllabusState.index;
+}
+
+function getConceptLiveMetrics(concept) {
+  const st = syllabusState.stats?.byConcept?.[concept.concept_id];
+  if (st) return st;
+  const fallback = window.ResiProSyllabus.computeConceptPriority(concept, []);
+  return {
+    questionCount: 0,
+    lessonCount: 0,
+    capsuleCount: 0,
+    priorityScore: fallback.score,
+    rawFormulaScore: 0,
+    usedFallback: true,
+    priorityTier: fallback.priorityTier,
+    yearCounts: fallback.counts,
+    masteryPct: 0,
+    attempts: 0,
+    correctCount: 0
+  };
+}
+
+function formatWeightBadgeFa(hint) {
+  if (hint === 'high') return { label: 'پرتکرار', cls: 'tone-rose' };
+  if (hint === 'medium') return { label: 'متوسط', cls: 'tone-amber' };
+  return { label: 'پایه', cls: 'tone-slate' };
+}
+
+function formatDecimalFa(num) {
+  const rounded = Math.round(Number(num || 0) * 10) / 10;
+  return faNum(rounded.toFixed(rounded % 1 === 0 ? 0 : 1));
+}
+
+function renderConceptCardHtml(concept, { showBreadcrumb = false, matchedAlias = null } = {}) {
+  const idx = syllabusState.index;
+  const m = getConceptLiveMetrics(concept);
+  const wMeta = formatWeightBadgeFa(concept.exam_weight_hint);
+  const isHighlighted = syllabusState.highlightedConceptId === concept.concept_id;
+  const crossHtml = (concept.cross_links || []).map((targetId) => {
+    const target = idx.conceptMap.get(targetId);
+    if (!target) return '';
+    return `
+      <button type="button" class="syl-cross-chip" data-jump-concept="${esc(targetId)}" title="${esc(target.subject_fa)} — ${esc(target.title_fa)}">
+        <span class="syl-cross-code">${esc(targetId)}</span>
+        <span class="syl-cross-name">${esc(target.title_fa)}</span>
+      </button>
+    `;
+  }).join('');
+
+  return `
+    <article id="concept-card-${esc(concept.concept_id)}" class="syl-concept-card ${isHighlighted ? 'is-highlighted' : ''}" data-concept-card="${esc(concept.concept_id)}">
+      <div class="syl-concept-head">
+        <div class="syl-concept-id-row">
+          <code class="syl-concept-code">${esc(concept.concept_id)}</code>
+          <span class="syl-weight-tag ${wMeta.cls}">${wMeta.label}</span>
+          <span class="syl-priority-tag ${m.priorityTier === 'high' ? 'is-hot' : ''}" title="${m.usedFallback ? 'تخمین اولیه از وزن سرفصل دوره ۵۴' : 'امتیاز وزنی سنوات ۱۳۹۱ تا ۱۴۰۵'}">
+            اولویت ${formatDecimalFa(m.priorityScore)}${m.usedFallback ? ' (تخمین)' : ''}
+          </span>
+        </div>
+        <div class="syl-concept-actions">
+          <button type="button" class="syl-action-btn" data-open-concept="${esc(concept.concept_id)}">جزئیات</button>
+          <button type="button" class="syl-action-btn primary" data-quiz-concept="${esc(concept.concept_id)}" ${m.questionCount === 0 ? 'disabled title="هنوز سوال تاییدشده‌ای به این کد متصل نشده است"' : ''}>
+            تست (${faNum(m.questionCount)})
+          </button>
+        </div>
+      </div>
+
+      ${showBreadcrumb ? `
+        <div class="syl-breadcrumb">
+          <span>${esc(concept.subject_fa)}</span>
+          <span aria-hidden="true">←</span>
+          <span>${esc(concept.chapter_fa)}</span>
+        </div>
+      ` : ''}
+
+      <h4 class="syl-concept-title">${esc(concept.title_fa)}</h4>
+      ${concept.title_en ? `<div class="syl-concept-en" dir="ltr">${esc(concept.title_en)}</div>` : ''}
+
+      ${matchedAlias ? `
+        <div class="syl-alias-hit">تطابق کلیدواژه: <strong>${esc(matchedAlias)}</strong></div>
+      ` : ''}
+
+      <div class="syl-metrics-strip tabular-nums">
+        <span>${faNum(m.questionCount)} تست</span>
+        <span class="syl-dot" aria-hidden="true">·</span>
+        <span>${faNum(m.lessonCount + m.capsuleCount)} درسنامه/کپسول</span>
+        <span class="syl-dot" aria-hidden="true">·</span>
+        <span class="${m.attempts > 0 && m.masteryPct >= 75 ? 'syl-mastery-good' : ''}">
+          تسلط: ${m.attempts > 0 ? `${faNum(m.masteryPct)}٪ (${faNum(m.correctCount)}/${faNum(m.attempts)})` : 'شروع‌نشده'}
+        </span>
+      </div>
+
+      ${m.attempts > 0 ? `
+        <div class="syl-mastery-bar" aria-label="درصد تسلط">
+          <span style="width:${Math.min(100, Math.max(4, m.masteryPct))}%"></span>
+        </div>
+      ` : ''}
+
+      ${crossHtml ? `
+        <div class="syl-cross-row">
+          <span class="syl-cross-lbl">پیوندهای افتراقی:</span>
+          <div class="syl-cross-list">${crossHtml}</div>
+        </div>
+      ` : ''}
+    </article>
+  `;
+}
+
+function renderSyllabusResultsOnly() {
+  const host = $('#syllabusResultsHost');
+  const idx = syllabusState.index;
+  if (!host || !idx) return;
+
+  const q = syllabusState.searchQuery.trim();
+  const weightFilter = syllabusState.weightFilter;
+
+  if (q.length > 0) {
+    const matches = window.ResiProSyllabus.searchSyllabus(idx, q, {
+      weightHint: weightFilter === 'all' ? '' : weightFilter,
+      limit: 80
+    });
+    if (matches.length === 0) {
+      host.innerHTML = `
+        <div class="empty-state">
+          <span class="material-symbols-rounded">search_off</span>
+          <p>میکرومبحثی با کلیدواژه «${esc(q)}» یافت نشد. می‌توانید کد مبحث (مثلاً INT-PULM-001) یا نام انگلیسی/فارسی را جستجو کنید.</p>
+        </div>
+      `;
+    } else {
+      host.innerHTML = `
+        <div class="syl-results-meta tabular-nums">
+          نمایش <strong>${faNum(matches.length)}</strong> میکرومبحث منطبق با «${esc(q)}» در کل ۱۹ درس دوره ۵۴
+        </div>
+        <div class="syl-concept-stack">
+          ${matches.map((m) => renderConceptCardHtml(m.concept, { showBreadcrumb: true, matchedAlias: m.matchedAlias })).join('')}
+        </div>
+      `;
+    }
+    bindSyllabusResultEvents(host);
+    return;
+  }
+
+  if (syllabusState.mode === 'high-yield') {
+    let list = idx.concepts.slice();
+    if (weightFilter !== 'all') {
+      list = list.filter((c) => c.exam_weight_hint === weightFilter);
+    }
+    list.sort((a, b) => {
+      const ma = getConceptLiveMetrics(a);
+      const mb = getConceptLiveMetrics(b);
+      if (mb.priorityScore !== ma.priorityScore) return mb.priorityScore - ma.priorityScore;
+      if (mb.questionCount !== ma.questionCount) return mb.questionCount - ma.questionCount;
+      const wMap = { high: 3, medium: 2, low: 1 };
+      return (wMap[mb.weightHint] || 0) - (wMap[ma.weightHint] || 0);
+    });
+    const topList = list.slice(0, 80);
+    host.innerHTML = `
+      <div class="syl-formula-banner">
+        <strong>موتور اولویت‌بندی High-Yield دوره ۵۴:</strong>
+        <span>امتیاز هر مبحث بر اساس فراوانی سنوات ۱۴۰۱–۱۴۰۵ (ضریب ۳)، ۱۳۹۶–۱۴۰۰ (ضریب ۱.۵) و ۱۳۹۱–۱۳۹۵ (ضریب ۰.۵) محاسبه شده و در نبود سابقه تست از وزن رسمی سرفصل (<code>exam_weight_hint</code>) استفاده می‌شود.</span>
+      </div>
+      <div class="syl-concept-stack">
+        ${topList.map((c) => renderConceptCardHtml(c, { showBreadcrumb: true })).join('')}
+      </div>
+    `;
+    bindSyllabusResultEvents(host);
+    return;
+  }
+
+  // حالت درختواره ۳ سطحی: ۱۹ درس ← ۱۱۰ فصل ← ۴۶۷ میکرومبحث
+  const activeSubj = idx.subjectMap.get(syllabusState.selectedSubjectCode) || idx.subjects[0];
+  const subjButtonsHtml = idx.subjects.map((s) => {
+    const qTotal = s.chapters.reduce((sum, ch) => sum + ch.concepts.reduce((cSum, c) => cSum + getConceptLiveMetrics(c).questionCount, 0), 0);
+    const isAct = s.subject_code === activeSubj.subject_code;
+    return `
+      <button type="button" class="syl-subj-tab ${isAct ? 'active' : ''}" data-syl-subj="${esc(s.subject_code)}">
+        <span class="syl-subj-code">${esc(s.subject_code)}</span>
+        <span class="syl-subj-name">${esc(s.subject_fa)}</span>
+        <span class="syl-subj-count tabular-nums">${faNum(s.conceptCount)} مبحث${qTotal > 0 ? ` · ${faNum(qTotal)} تست` : ''}</span>
+      </button>
+    `;
+  }).join('');
+
+  const chaptersHtml = activeSubj.chapters.map((ch) => {
+    const filteredConcepts = weightFilter === 'all'
+      ? ch.concepts
+      : ch.concepts.filter((c) => c.exam_weight_hint === weightFilter);
+    if (filteredConcepts.length === 0) return '';
+    const chKey = `${activeSubj.subject_code}::${ch.chapter_code}`;
+    const isOpen = syllabusState.expandedChapters.has(chKey);
+    const chQuestions = filteredConcepts.reduce((acc, c) => acc + getConceptLiveMetrics(c).questionCount, 0);
+
+    return `
+      <div class="syl-chapter-box ${isOpen ? 'open' : ''}">
+        <button type="button" class="syl-chapter-head" data-syl-chapter="${esc(chKey)}" aria-expanded="${isOpen ? 'true' : 'false'}">
+          <div class="syl-chapter-titles">
+            <div class="syl-chapter-code-row">
+              <code class="syl-chapter-code">${esc(activeSubj.subject_code)}-${esc(ch.chapter_code)}</code>
+              <span class="syl-chapter-meta tabular-nums">${faNum(filteredConcepts.length)} میکرومبحث · ${faNum(chQuestions)} تست</span>
+            </div>
+            <h3 class="syl-chapter-fa">${esc(ch.title_fa)}</h3>
+            ${ch.title_en ? `<div class="syl-chapter-en" dir="ltr">${esc(ch.title_en)}</div>` : ''}
+          </div>
+          <span class="material-symbols-rounded syl-chapter-chev">${isOpen ? 'expand_less' : 'expand_more'}</span>
+        </button>
+        ${isOpen ? `
+          <div class="syl-chapter-body">
+            ${filteredConcepts.map((c) => renderConceptCardHtml(c)).join('')}
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }).filter(Boolean).join('');
+
+  host.innerHTML = `
+    <div class="syl-subjects-strip" role="tablist" aria-label="۱۹ درس قفل‌شده دوره ۵۴">
+      ${subjButtonsHtml}
+    </div>
+
+    <div class="syl-subject-banner">
+      <div>
+        <div class="syl-subject-banner-top">
+          <code class="syl-concept-code">${esc(activeSubj.subject_code)}</code>
+          <h3>${esc(activeSubj.subject_fa)}</h3>
+          <span class="syl-chapter-meta tabular-nums">${faNum(activeSubj.chapterCount)} فصل · ${faNum(activeSubj.conceptCount)} میکرومبحث</span>
+        </div>
+        ${activeSubj.official_source ? `<p class="syl-official-src"><strong>منبع رسمی دوره ۵۴:</strong> ${esc(activeSubj.official_source)}</p>` : ''}
+      </div>
+      <div class="syl-expand-controls">
+        <button type="button" class="syl-action-btn" id="sylExpandAllCh">باز کردن همه فصول</button>
+        <button type="button" class="syl-action-btn" id="sylCollapseAllCh">بستن همه</button>
+      </div>
+    </div>
+
+    <div class="syl-chapters-list">
+      ${chaptersHtml || `<div class="empty-state"><p>در این فیلتر اهمیتی میکرومبحثی برای درس ${esc(activeSubj.subject_fa)} وجود ندارد.</p></div>`}
+    </div>
+  `;
+
+  $$('[data-syl-subj]', host).forEach((btn) => btn.addEventListener('click', () => {
+    syllabusState.selectedSubjectCode = btn.dataset.sylSubj;
+    const subj = idx.subjectMap.get(syllabusState.selectedSubjectCode);
+    if (subj && subj.chapters[0]) {
+      const firstKey = `${subj.subject_code}::${subj.chapters[0].chapter_code}`;
+      if (!Array.from(syllabusState.expandedChapters).some((k) => k.startsWith(`${subj.subject_code}::`))) {
+        syllabusState.expandedChapters.add(firstKey);
+      }
+    }
+    renderSyllabusResultsOnly();
+  }));
+
+  $$('[data-syl-chapter]', host).forEach((btn) => btn.addEventListener('click', () => {
+    const key = btn.dataset.sylChapter;
+    if (syllabusState.expandedChapters.has(key)) syllabusState.expandedChapters.delete(key);
+    else syllabusState.expandedChapters.add(key);
+    renderSyllabusResultsOnly();
+  }));
+
+  $('#sylExpandAllCh')?.addEventListener('click', () => {
+    activeSubj.chapters.forEach((ch) => syllabusState.expandedChapters.add(`${activeSubj.subject_code}::${ch.chapter_code}`));
+    renderSyllabusResultsOnly();
+  });
+  $('#sylCollapseAllCh')?.addEventListener('click', () => {
+    activeSubj.chapters.forEach((ch) => syllabusState.expandedChapters.delete(`${activeSubj.subject_code}::${ch.chapter_code}`));
+    renderSyllabusResultsOnly();
+  });
+
+  bindSyllabusResultEvents(host);
+}
+
+function bindSyllabusResultEvents(root) {
+  $$('[data-open-concept]', root).forEach((btn) => {
+    btn.addEventListener('click', () => openSyllabusConceptSheet(btn.dataset.openConcept));
+  });
+  $$('[data-quiz-concept]', root).forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cid = btn.dataset.quizConcept;
+      const concept = syllabusState.index?.conceptMap.get(cid);
+      launchQuizFromServer({
+        mode: 'study',
+        source: 'concept',
+        conceptId: cid,
+        count: 20,
+        title: concept ? `تست‌های ${concept.title_fa} (${cid})` : `تست‌های ${cid}`
+      });
+    });
+  });
+  $$('[data-jump-concept]', root).forEach((btn) => {
+    btn.addEventListener('click', () => jumpToSyllabusConcept(btn.dataset.jumpConcept, { openSheet: false }));
+  });
+}
+
+function jumpToSyllabusConcept(targetConceptId, { openSheet = false } = {}) {
+  const idx = syllabusState.index;
+  if (!idx) return;
+  const cid = String(targetConceptId || '').trim().toUpperCase();
+  const target = idx.conceptMap.get(cid);
+  if (!target) {
+    showToast('شناسه مقصد در سرفصل دوره ۵۴ یافت نشد.', 'error');
+    return;
+  }
+
+  syllabusState.mode = 'tree';
+  syllabusState.searchQuery = '';
+  syllabusState.weightFilter = 'all';
+  syllabusState.selectedSubjectCode = target.subject_code;
+  syllabusState.expandedChapters.add(`${target.subject_code}::${target.chapter_code}`);
+  syllabusState.highlightedConceptId = cid;
+
+  if (state.currentView !== 'syllabus') {
+    navigate('syllabus');
+  } else {
+    const searchEl = $('#syllabusSearchInput');
+    if (searchEl) searchEl.value = '';
+    $$('[data-syl-mode]').forEach((b) => b.classList.toggle('active', b.dataset.sylMode === 'tree'));
+    $$('[data-syl-weight]').forEach((b) => b.classList.toggle('active', b.dataset.sylWeight === 'all'));
+    renderSyllabusResultsOnly();
+  }
+
+  requestAnimationFrame(() => {
+    const card = document.getElementById(`concept-card-${cid}`);
+    if (card) {
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  });
+
+  showToast(`انتقال به ${target.subject_fa}: ${target.title_fa} (${cid})`, 'success');
+  if (openSheet) {
+    openSyllabusConceptSheet(cid);
+  }
+}
+
+async function openSyllabusConceptSheet(conceptId) {
+  await ensureSyllabusLoaded();
+  const cid = String(conceptId || '').trim().toUpperCase();
+  const localConcept = syllabusState.index?.conceptMap.get(cid);
+  if (!localConcept) return;
+
+  openSheet(`${localConcept.title_fa} (${cid})`, `
+    <div class="empty-state" style="padding:28px 12px;">
+      <span class="material-symbols-rounded">sync</span>
+      <p>در حال بارگذاری منابع و سوالات متصل به ${esc(cid)}...</p>
+    </div>
+  `);
+
+  let detail = null;
+  try {
+    detail = await api(`/api/syllabus/concept/${encodeURIComponent(cid)}`);
+  } catch {
+    const fallbackPrio = window.ResiProSyllabus.computeConceptPriority(localConcept, []);
+    detail = {
+      concept: localConcept,
+      priority: fallbackPrio,
+      crossLinks: (localConcept.cross_links || []).map((t) => syllabusState.index.conceptMap.get(t)).filter(Boolean),
+      userProgress: { attempts: 0, correctCount: 0, masteryPct: 0 },
+      questions: [],
+      lessons: [],
+      capsules: []
+    };
+  }
+
+  const c = detail.concept;
+  const pr = detail.priority;
+  const up = detail.userProgress;
+  const wMeta = formatWeightBadgeFa(c.exam_weight_hint);
+
+  openSheet(`${c.title_fa}`, `
+    <div class="syl-sheet-body">
+      <div class="syl-sheet-meta">
+        <code class="syl-concept-code">${esc(c.concept_id)}</code>
+        <span class="syl-weight-tag ${wMeta.cls}">${wMeta.label}</span>
+        <span class="syl-priority-tag ${pr.priorityTier === 'high' ? 'is-hot' : ''}">
+          امتیاز High-Yield: ${formatDecimalFa(pr.score)}
+        </span>
+      </div>
+
+      <div class="syl-breadcrumb" style="margin-bottom:6px;">
+        <span>${esc(c.subject_fa)}</span>
+        <span aria-hidden="true">←</span>
+        <span>${esc(c.chapter_fa)}</span>
+      </div>
+      ${c.title_en ? `<div class="syl-concept-en" dir="ltr" style="margin-bottom:10px;">${esc(c.title_en)}</div>` : ''}
+      ${c.official_source ? `<p class="syl-official-src" style="margin-bottom:12px;"><strong>منبع رسمی:</strong> ${esc(c.official_source)}</p>` : ''}
+
+      <div class="syl-sheet-kpi-grid tabular-nums">
+        <div class="syl-sheet-kpi">
+          <span>تست‌های متصل</span>
+          <strong>${faNum(detail.questions.length)}</strong>
+        </div>
+        <div class="syl-sheet-kpi">
+          <span>درسنامه / کپسول</span>
+          <strong>${faNum(detail.lessons.length + detail.capsules.length)}</strong>
+        </div>
+        <div class="syl-sheet-kpi">
+          <span>درصد تسلط شما</span>
+          <strong>${up.attempts > 0 ? `${faNum(up.masteryPct)}٪` : '—'}</strong>
+        </div>
+      </div>
+
+      <div class="syl-formula-mini tabular-nums">
+        ${pr.usedFallback
+          ? `برآورد اولویت بر پایه وزن رسمی سرفصل دوره ۵۴ (${wMeta.label} = ${formatDecimalFa(pr.score)})`
+          : `فراوانی سنوات: ۱۴۰۱-۱۴۰۵ (${faNum(pr.counts.recent1401_1405)}×۳) + ۱۳۹۶-۱۴۰۰ (${faNum(pr.counts.mid1396_1400)}×۱.۵) + ۱۳۹۱-۱۳۹۵ (${faNum(pr.counts.old1391_1395)}×۰.۵)`}
+      </div>
+
+      ${c.aliases?.length ? `
+        <div class="syl-sheet-section">
+          <div class="syl-sheet-sec-title">کلیدواژه‌های بالینی (Aliases)</div>
+          <div class="syl-aliases-wrap">
+            ${c.aliases.map((al) => `<span class="syl-alias-tag">${esc(al)}</span>`).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      ${detail.crossLinks?.length ? `
+        <div class="syl-sheet-section">
+          <div class="syl-sheet-sec-title">پیوندهای افتراقی در سایر دروس (Cross-Links)</div>
+          <div class="syl-cross-list">
+            ${detail.crossLinks.map((cl) => `
+              <button type="button" class="syl-cross-chip" data-sheet-jump="${esc(cl.concept_id)}">
+                <span class="syl-cross-code">${esc(cl.concept_id)}</span>
+                <span class="syl-cross-name">${esc(cl.subject_fa)}: ${esc(cl.title_fa)}</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      ${detail.lessons?.length ? `
+        <div class="syl-sheet-section">
+          <div class="syl-sheet-sec-title">درسنامه‌های متصل (${faNum(detail.lessons.length)})</div>
+          <div class="syl-linked-list">
+            ${detail.lessons.map((l) => `
+              <button type="button" class="syl-linked-row" data-sheet-open-lesson="${esc(l.id)}">
+                <span>${esc(l.title)}</span>
+                <span class="syl-linked-sub">${faNum(l.readMinutes)} دقیقه</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      ${detail.questions?.length ? `
+        <div class="syl-sheet-section">
+          <div class="syl-sheet-sec-title">نمونه سوالات متصل (${faNum(detail.questions.length)})</div>
+          <div class="syl-linked-list">
+            ${detail.questions.slice(0, 6).map((q) => `
+              <div class="syl-linked-q">
+                <div class="syl-linked-q-head">
+                  <span>${esc(q.year)}</span>
+                  <span>اطمینان تگ: ${faNum(Math.round((q.mappingConfidence || 0) * 100))}٪</span>
+                </div>
+                <p>${esc(q.stemPreview)}</p>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-primary" style="flex:1;min-width:190px;" id="sylSheetStartQuiz" ${detail.questions.length === 0 ? 'disabled' : ''}>
+          شروع تست‌های این میکرومبحث (${faNum(detail.questions.length)})
+        </button>
+        ${state.user?.isAdmin ? `
+          <button type="button" class="btn btn-emerald" style="flex:1;min-width:190px;" id="sylSheetGenLesson">
+            <span class="material-symbols-rounded" style="font-size:17px;">auto_awesome</span>
+            تولید درسنامه با AI برای این مبحث
+          </button>
+        ` : ''}
+      </div>
+    </div>
+  `);
+
+  $$('[data-sheet-jump]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      jumpToSyllabusConcept(btn.dataset.sheetJump, { openSheet: true });
+    });
+  });
+
+  $$('[data-sheet-open-lesson]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const lessonId = btn.dataset.sheetOpenLesson;
+      closeSheet();
+      if (typeof openLessonReader === 'function') {
+        openLessonReader(lessonId);
+      } else {
+        state.selectedLessonId = lessonId;
+        navigate('lesson-reader');
+      }
+    });
+  });
+
+  $('#sylSheetStartQuiz')?.addEventListener('click', () => {
+    closeSheet();
+    launchQuizFromServer({
+      mode: 'study',
+      source: 'concept',
+      conceptId: c.concept_id,
+      count: Math.min(25, Math.max(5, detail.questions.length)),
+      title: `تست‌های ${c.title_fa} (${c.concept_id})`
+    });
+  });
+
+  $('#sylSheetGenLesson')?.addEventListener('click', () => {
+    closeSheet();
+    openAdminAiLessonStudioForConcept(c.concept_id);
+  });
+}
+
+async function renderSyllabusView() {
+  const container = $('#view-syllabus');
+  if (!container) return;
+
+  if (!syllabusState.index) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <span class="material-symbols-rounded">sync</span>
+        <p>در حال بارگذاری درختواره سرفصل دوره ۵۴ (۱۹ درس · ۱۱۰ فصل · ۴۶۷ میکرومبحث)...</p>
+      </div>
+    `;
+  }
+
+  try {
+    await ensureSyllabusLoaded({ refreshStats: !syllabusState.stats });
+  } catch (err) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <span class="material-symbols-rounded">error_outline</span>
+        <p>${esc(err.message || 'خطا در بارگذاری درختواره سرفصل.')}</p>
+      </div>
+    `;
+    return;
+  }
+
+  const idx = syllabusState.index;
+  const totals = syllabusState.stats?.totals || {
+    ...idx.totals,
+    conceptsWithQuestions: 0,
+    masteredConcepts: 0,
+    totalPublishedQuestions: state.bankStats?.totalQuestions || 0
+  };
+
+  container.innerHTML = `
+    <div class="syl-hero-panel">
+      <div class="syl-hero-top">
+        <div>
+          <h2 class="syl-hero-title">درختواره استاندارد سرفصل دوره ۵۴</h2>
+          <p class="syl-hero-sub">منبع حقیقت واحد (نسخه ${esc(idx.schema_version)}) با جستجوی آنی کلیدواژه‌های فارسی/انگلیسی، پیوندهای افتراقی و اولویت‌بندی High-Yield</p>
+        </div>
+        <button type="button" class="syl-action-btn" id="sylRefreshStatsBtn">بروزرسانی آمار</button>
+      </div>
+
+      <div class="syl-kpi-bar tabular-nums">
+        <div class="syl-kpi-cell"><span>دروس قفل‌شده</span><strong>${faNum(idx.totals.subjects)}</strong></div>
+        <div class="syl-kpi-cell"><span>فصول استاندارد</span><strong>${faNum(idx.totals.chapters)}</strong></div>
+        <div class="syl-kpi-cell"><span>میکرومباحث (concept_id)</span><strong>${faNum(idx.totals.concepts)}</strong></div>
+        <div class="syl-kpi-cell"><span>مباحث دارای تست</span><strong>${faNum(totals.conceptsWithQuestions || 0)}</strong></div>
+      </div>
+
+      <div class="syl-search-wrap">
+        <span class="material-symbols-rounded syl-search-ico">search</span>
+        <input type="search" id="syllabusSearchInput" class="syl-search-input" value="${esc(syllabusState.searchQuery)}" placeholder="جستجوی آنی در ۴۶۷ مبحث و کلیدواژه‌ها (مثلاً: اسپیرومتری، V/Q mismatch، پوداگرا، INT-PULM-004)..." autocomplete="off" />
+        <button type="button" id="sylClearSearchBtn" class="syl-search-clear ${syllabusState.searchQuery ? '' : 'hidden'}" aria-label="پاک کردن جستجو">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+
+      <div class="syl-toolbar">
+        <div class="syl-seg-group" role="tablist">
+          <button type="button" class="syl-seg-btn ${syllabusState.mode === 'tree' ? 'active' : ''}" data-syl-mode="tree">درختواره (درس ← فصل ← مبحث)</button>
+          <button type="button" class="syl-seg-btn ${syllabusState.mode === 'high-yield' ? 'active' : ''}" data-syl-mode="high-yield">پرتکرارترین مباحث (High-Yield)</button>
+        </div>
+
+        <div class="syl-filter-group">
+          <button type="button" class="syl-filter-btn ${syllabusState.weightFilter === 'all' ? 'active' : ''}" data-syl-weight="all">همه</button>
+          <button type="button" class="syl-filter-btn ${syllabusState.weightFilter === 'high' ? 'active' : ''}" data-syl-weight="high">پرتکرار</button>
+          <button type="button" class="syl-filter-btn ${syllabusState.weightFilter === 'medium' ? 'active' : ''}" data-syl-weight="medium">متوسط</button>
+          <button type="button" class="syl-filter-btn ${syllabusState.weightFilter === 'low' ? 'active' : ''}" data-syl-weight="low">پایه</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="syllabusResultsHost"></div>
+  `;
+
+  const searchInput = $('#syllabusSearchInput');
+  const clearBtn = $('#sylClearSearchBtn');
+
+  searchInput?.addEventListener('input', (e) => {
+    syllabusState.searchQuery = e.target.value;
+    clearBtn?.classList.toggle('hidden', !syllabusState.searchQuery);
+    renderSyllabusResultsOnly();
+  });
+
+  clearBtn?.addEventListener('click', () => {
+    syllabusState.searchQuery = '';
+    if (searchInput) searchInput.value = '';
+    clearBtn.classList.add('hidden');
+    renderSyllabusResultsOnly();
+    searchInput?.focus();
+  });
+
+  $$('[data-syl-mode]', container).forEach((btn) => {
+    btn.addEventListener('click', () => {
+      syllabusState.mode = btn.dataset.sylMode;
+      $$('[data-syl-mode]', container).forEach((b) => b.classList.toggle('active', b === btn));
+      renderSyllabusResultsOnly();
+    });
+  });
+
+  $$('[data-syl-weight]', container).forEach((btn) => {
+    btn.addEventListener('click', () => {
+      syllabusState.weightFilter = btn.dataset.sylWeight;
+      $$('[data-syl-weight]', container).forEach((b) => b.classList.toggle('active', b === btn));
+      renderSyllabusResultsOnly();
+    });
+  });
+
+  $('#sylRefreshStatsBtn')?.addEventListener('click', async () => {
+    await ensureSyllabusLoaded({ refreshStats: true });
+    showToast('آمار درختواره و امتیاز High-Yield بروزرسانی شد.', 'success');
+    renderSyllabusView();
+  });
+
+  renderSyllabusResultsOnly();
+}
+
+// ================= صف بازبینی تگ‌های ادمین (Closed-Set Multi-Pass Engine + Review Queue) =================
+const adminTaxonomyState = {
+  status: 'needs_review',
+  subjectId: 'all',
+  search: '',
+  page: 1,
+  loading: false,
+  autoTagging: false,
+  cancelRequested: false,
+  batchScope: 'needs_review',
+  batchPasses: 2,
+  progress: null, // { running, mode, passes, total, done, chunkIndex, totalChunks, currentSubject, verified, pending, unmapped, consensus, corrected, fallbackCount, lastError, finished, cancelled }
+  data: null,
+  draftSelections: {} // { [questionId]: string[] }
+};
+
+function renderTaxProgressPanelHtml() {
+  const p = adminTaxonomyState.progress;
+  if (!p) return '';
+  const pct = p.total > 0 ? Math.min(100, Math.round((p.done / p.total) * 100)) : 0;
+  const modeTitle = p.mode === 'ai'
+    ? `موتور چنددوره هوش مصنوعی (${faNum(p.passes)} دور بررسی + داوری خودکار اختلاف‌ها)`
+    : 'تطبیق سریع بسته‌مجموعه آفلاین';
+  const statusBadge = p.running
+    ? `<span class="tax-run-badge is-running">در حال اجرا · دسته ${faNum(p.chunkIndex)} از ${faNum(p.totalChunks)}</span>`
+    : (p.cancelled
+      ? `<span class="tax-run-badge is-warn">متوقف‌شده توسط ادمین (ذخیره تا سوال ${faNum(p.done)})</span>`
+      : `<span class="tax-run-badge is-done">پایان بررسی کامل (${faNum(p.done)} سوال)</span>`);
+
+  return `
+    <div class="tax-progress-panel ${p.running ? 'is-active' : 'is-finished'}">
+      <div class="tax-progress-head">
+        <div>
+          <strong>${modeTitle}</strong>
+          <div class="tax-progress-sub">
+            ${p.running
+              ? `در حال تحلیل درس: <strong>${esc(p.currentSubject || 'در حال آماده‌سازی...')}</strong>`
+              : `نتیجه نهایی عملیات روی ${faNum(p.done)} سوال از ${faNum(p.total)} سوال هدف`}
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          ${statusBadge}
+          ${p.running ? `<button type="button" class="btn btn-ghost small" id="taxCancelBatchBtn">توقف امن</button>` : `<button type="button" class="icon-btn small" id="taxCloseProgressBtn" aria-label="بستن گزارش"><span class="material-symbols-rounded" style="font-size:17px;">close</span></button>`}
+        </div>
+      </div>
+
+      <div class="tax-progress-bar-wrap tabular-nums">
+        <div class="tax-progress-track">
+          <div class="tax-progress-fill" style="width:${pct}%;"></div>
+        </div>
+        <span class="tax-progress-pct">${faNum(p.done)} / ${faNum(p.total)} (${faNum(pct)}٪)</span>
+      </div>
+
+      <div class="tax-live-stats tabular-nums">
+        <div class="tax-live-stat is-ok"><span>تایید قطعی (Verified)</span><strong>${faNum(p.verified)}</strong></div>
+        <div class="tax-live-stat is-accent"><span>توافق چنددوره</span><strong>${faNum(p.consensus)}</strong></div>
+        <div class="tax-live-stat is-info"><span>اصلاح در بازبینی</span><strong>${faNum(p.corrected)}</strong></div>
+        <div class="tax-live-stat is-warn"><span>نیازمند بررسی</span><strong>${faNum(p.pending)}</strong></div>
+        <div class="tax-live-stat is-bad"><span>بدون تطابق</span><strong>${faNum(p.unmapped)}</strong></div>
+      </div>
+
+      ${p.fallbackCount > 0 ? `
+        <div class="tax-progress-warn">
+          <span class="material-symbols-rounded" style="font-size:16px;">warning</span>
+          <span>${faNum(p.fallbackCount)} سوال به دلیل محدودیت/خطای پاسخ سرویس AI با موتور آفلاین بسته‌مجموعه تطبیق داده شد${p.lastError ? ` (${esc(p.lastError)})` : ''}.</span>
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function updateTaxProgressPanelDOM() {
+  const host = $('#taxLiveProgressHost');
+  if (!host) return;
+  host.innerHTML = renderTaxProgressPanelHtml();
+  $('#taxCancelBatchBtn', host)?.addEventListener('click', () => {
+    adminTaxonomyState.cancelRequested = true;
+    showToast('درخواست توقف ثبت شد؛ پس از اتمام دسته فعلی متوقف می‌شود.', 'info');
+  });
+  $('#taxCloseProgressBtn', host)?.addEventListener('click', () => {
+    adminTaxonomyState.progress = null;
+    host.innerHTML = '';
+  });
+}
+
+async function renderAdminTaxonomyQueueTab() {
+  const body = $('#adminTabBody');
+  if (!body) return;
+
+  body.innerHTML = `<div class="empty-state"><span class="material-symbols-rounded">sync</span><p>در حال بارگذاری صف بازبینی تگ‌های سرفصل دوره ۵۴...</p></div>`;
+
+  try {
+    await ensureSyllabusLoaded();
+    const params = new URLSearchParams({
+      status: adminTaxonomyState.status,
+      subjectId: adminTaxonomyState.subjectId,
+      search: adminTaxonomyState.search,
+      page: String(adminTaxonomyState.page),
+      limit: '15'
+    });
+    adminTaxonomyState.data = await api(`/api/admin/taxonomy/review-queue?${params.toString()}`);
+  } catch (err) {
+    body.innerHTML = `<div class="empty-state"><p>${esc(err.message || 'خطا در دریافت صف بازبینی.')}</p></div>`;
+    return;
+  }
+
+  const d = adminTaxonomyState.data;
+  const s = d.summary || { total: 0, verified: 0, pending_review: 0, unmapped: 0 };
+  const idx = syllabusState.index;
+  const needsReviewCount = (s.pending_review || 0) + (s.unmapped || 0);
+
+  body.innerHTML = `
+    <div class="kpi-grid" style="margin-bottom:12px;">
+      <div class="kpi-card"><div class="kpi-lbl">تایید نهایی (≥۸۵٪)</div><div class="kpi-val" style="color:var(--emerald-text);">${faNum(s.verified)}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">نیازمند بازبینی (&lt;۸۵٪)</div><div class="kpi-val" style="color:var(--amber-text);">${faNum(s.pending_review)}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">بدون تگ (Unmapped)</div><div class="kpi-val" style="color:var(--rose-text);">${faNum(s.unmapped)}</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">کل سوالات بانک</div><div class="kpi-val">${faNum(s.total)}</div></div>
+    </div>
+
+    <div class="tax-engine-card">
+      <div class="tax-engine-head">
+        <div>
+          <strong class="tax-engine-title">
+            <span class="material-symbols-rounded" style="font-size:19px;color:var(--emerald-text);">verified_user</span>
+            برچسب‌گذاری کامل و چنددوره همه سوالات با هوش مصنوعی
+          </strong>
+          <p class="tax-engine-desc">
+            به جای پردازش چند سوال محدود، تمام سوالات انتخابی به صورت دسته‌ای (بر اساس درس قفل‌شده) در <strong>۲ یا ۳ دور مستقل</strong> (تشخیص اولیه ← بازبینی مستقل ← داوری نهایی) بررسی و دقیقاً در دسته صحیح سرفصل دوره ۵۴ قرار می‌گیرند.
+          </p>
+        </div>
+      </div>
+
+      <div class="tax-engine-controls">
+        <label class="tax-engine-field">
+          <span>دامنه سوالات هدف</span>
+          <select id="taxBatchScopeSelect" class="form-input" ${adminTaxonomyState.autoTagging ? 'disabled' : ''}>
+            <option value="needs_review" ${adminTaxonomyState.batchScope === 'needs_review' ? 'selected' : ''}>همه سوالات بدون تگ و نیازمند بازبینی (${faNum(needsReviewCount)} سوال)</option>
+            <option value="unmapped" ${adminTaxonomyState.batchScope === 'unmapped' ? 'selected' : ''}>فقط سوالات بدون تگ / Unmapped (${faNum(s.unmapped)} سوال)</option>
+            <option value="all" ${adminTaxonomyState.batchScope === 'all' ? 'selected' : ''}>بازبینی و کنترل مجدد کل بانک سوالات (${faNum(s.total)} سوال)</option>
+          </select>
+        </label>
+
+        <label class="tax-engine-field">
+          <span>تعداد دورهای بررسی و کنترل خطا (AI)</span>
+          <select id="taxBatchPassesSelect" class="form-input" ${adminTaxonomyState.autoTagging ? 'disabled' : ''}>
+            <option value="2" ${adminTaxonomyState.batchPasses === 2 ? 'selected' : ''}>۲ دور بررسی + داوری خودکار اختلاف‌ها (سریع و بسیار دقیق)</option>
+            <option value="3" ${adminTaxonomyState.batchPasses === 3 ? 'selected' : ''}>۳ دور کامل روی همه سوالات (حداکثر دقت و اطمینان)</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="tax-toolbar-actions">
+        <button type="button" class="btn btn-emerald" id="taxAutoTagAiBtn" ${adminTaxonomyState.autoTagging ? 'disabled' : ''}>
+          <span class="material-symbols-rounded" style="font-size:18px;">auto_awesome</span>
+          شروع برچسب‌گذاری کامل همه سوالات با AI
+        </button>
+        <button type="button" class="btn btn-primary" id="taxAutoTagDetBtn" ${adminTaxonomyState.autoTagging ? 'disabled' : ''}>
+          <span class="material-symbols-rounded" style="font-size:18px;">bolt</span>
+          تطبیق سریع آفلاین همه سوالات
+        </button>
+      </div>
+
+      <div id="taxLiveProgressHost">${renderTaxProgressPanelHtml()}</div>
+    </div>
+
+    <div class="tax-toolbar">
+      <div class="tax-toolbar-filters">
+        <select id="taxStatusFilter" class="form-input">
+          <option value="needs_review" ${adminTaxonomyState.status === 'needs_review' ? 'selected' : ''}>صف بازبینی (نیازمند بررسی &lt;۸۵٪ و بدون تگ)</option>
+          <option value="pending_review" ${adminTaxonomyState.status === 'pending_review' ? 'selected' : ''}>فقط در انتظار بازبینی (Pending)</option>
+          <option value="unmapped" ${adminTaxonomyState.status === 'unmapped' ? 'selected' : ''}>فقط بدون تگ (Unmapped)</option>
+          <option value="verified" ${adminTaxonomyState.status === 'verified' ? 'selected' : ''}>تاییدشده‌ها (Verified)</option>
+          <option value="all" ${adminTaxonomyState.status === 'all' ? 'selected' : ''}>همه سوالات</option>
+        </select>
+
+        <select id="taxSubjectFilter" class="form-input">
+          <option value="all">همه ۱۷ درس</option>
+          ${(state.subjects || []).map((subj) => `<option value="${esc(subj.id)}" ${adminTaxonomyState.subjectId === subj.id ? 'selected' : ''}>${esc(subj.name)}</option>`).join('')}
+        </select>
+
+        <input type="search" id="taxSearchInput" class="form-input" value="${esc(adminTaxonomyState.search)}" placeholder="جستجو در متن سوال یا مبحث..." />
+      </div>
+    </div>
+
+    <div id="taxQueueList" class="tax-queue-list">
+      ${d.items.length === 0 ? `
+        <div class="empty-state">
+          <span class="material-symbols-rounded">verified</span>
+          <p>در این فیلتر هیچ سوالی در صف بازبینی باقی نمانده است.</p>
+        </div>
+      ` : d.items.map((item) => {
+        const currentSelected = adminTaxonomyState.draftSelections[item.id] || item.conceptIds || [];
+        adminTaxonomyState.draftSelections[item.id] = [...currentSelected];
+        const confPct = Math.round((item.mappingConfidence || 0) * 100);
+        const statusLabel = item.reviewStatus === 'verified'
+          ? 'تاییدشده (Verified)'
+          : (item.reviewStatus === 'pending_review' ? 'نیازمند بازبینی (<۸۵٪)' : 'بدون تگ (Unmapped)');
+        const statusCls = item.reviewStatus === 'verified' ? 'is-ok' : (item.reviewStatus === 'pending_review' ? 'is-warn' : 'is-bad');
+
+        return `
+          <div class="tax-q-card" data-tax-card="${esc(item.id)}">
+            <div class="tax-q-head">
+              <div class="tax-q-meta">
+                <span class="tax-status-tag ${statusCls}">${statusLabel}</span>
+                <span class="tax-conf-pill tabular-nums">اطمینان: ${faNum(confPct)}٪</span>
+                <span class="tax-route-tag">مسیریابی قفل‌شده: ${esc((item.routedSubjectCodes || []).join(' / '))}</span>
+                <span class="tax-year-tag">${esc(item.year)}</span>
+              </div>
+              <code class="tax-qid">${esc(item.id)}</code>
+            </div>
+
+            <div class="tax-q-subtopic">مبحث فعلی: <strong>${esc(item.subtopic)}</strong></div>
+            <p class="tax-q-stem">${esc(item.stem)}</p>
+
+            <div class="tax-selected-row" data-tax-selected="${esc(item.id)}">
+              ${renderTaxSelectedChipsHtml(item.id, currentSelected, idx)}
+            </div>
+
+            ${item.suggestedCandidates?.length ? `
+              <div class="tax-suggestions">
+                <span class="tax-sug-lbl">پیشنهاد موتور بسته‌مجموعه:</span>
+                ${item.suggestedCandidates.map((cand) => `
+                  <button type="button" class="tax-sug-btn" data-tax-add="${esc(item.id)}" data-cid="${esc(cand.concept_id)}" title="${esc((cand.matchedSignals || []).join(' · '))}">
+                    <code>${esc(cand.concept_id)}</code>
+                    <span>${esc(cand.title_fa)}</span>
+                    <em class="tabular-nums">${faNum(Math.round(cand.confidence * 100))}٪</em>
+                  </button>
+                `).join('')}
+              </div>
+            ` : ''}
+
+            <div class="tax-picker-row">
+              <div class="tax-picker-box">
+                <input type="text" class="form-input tax-picker-input" data-tax-search="${esc(item.id)}" data-subject-id="${esc(item.subjectId)}" placeholder="جستجو و افزودن concept_id قفل‌شده (فارسی/انگلیسی/کد)..." autocomplete="off" />
+                <div class="tax-picker-results hidden" data-tax-results="${esc(item.id)}"></div>
+              </div>
+              <button type="button" class="btn btn-primary tax-verify-btn" data-tax-save="${esc(item.id)}">
+                تایید نهایی (Verified)
+              </button>
+            </div>
+          </div>
+        `;
+      }).join('')}
+    </div>
+
+    ${d.pagination && d.pagination.totalPages > 1 ? `
+      <div class="tax-pagination">
+        <button type="button" class="btn btn-ghost" id="taxPrevPage" ${d.pagination.page <= 1 ? 'disabled' : ''}>صفحه قبل</button>
+        <span class="tabular-nums">صفحه ${faNum(d.pagination.page)} از ${faNum(d.pagination.totalPages)} (${faNum(d.pagination.total)} سوال)</span>
+        <button type="button" class="btn btn-ghost" id="taxNextPage" ${d.pagination.page >= d.pagination.totalPages ? 'disabled' : ''}>صفحه بعد</button>
+      </div>
+    ` : ''}
+  `;
+
+  updateTaxProgressPanelDOM();
+
+  $('#taxBatchScopeSelect')?.addEventListener('change', (e) => {
+    adminTaxonomyState.batchScope = e.target.value;
+  });
+  $('#taxBatchPassesSelect')?.addEventListener('change', (e) => {
+    adminTaxonomyState.batchPasses = parseInt(e.target.value, 10) || 2;
+  });
+
+  $('#taxStatusFilter')?.addEventListener('change', (e) => {
+    adminTaxonomyState.status = e.target.value;
+    adminTaxonomyState.page = 1;
+    renderAdminTaxonomyQueueTab();
+  });
+  $('#taxSubjectFilter')?.addEventListener('change', (e) => {
+    adminTaxonomyState.subjectId = e.target.value;
+    adminTaxonomyState.page = 1;
+    renderAdminTaxonomyQueueTab();
+  });
+  let searchTimer = null;
+  $('#taxSearchInput')?.addEventListener('input', (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      adminTaxonomyState.search = e.target.value.trim();
+      adminTaxonomyState.page = 1;
+      renderAdminTaxonomyQueueTab();
+    }, 280);
+  });
+
+  async function runFullBankAutoTag(mode) {
+    if (adminTaxonomyState.autoTagging) return;
+    adminTaxonomyState.autoTagging = true;
+    adminTaxonomyState.cancelRequested = false;
+
+    const scope = adminTaxonomyState.batchScope || 'needs_review';
+    const passes = adminTaxonomyState.batchPasses || 2;
+    const subjectId = adminTaxonomyState.subjectId || 'all';
+
+    // غیرفعال کردن دکمه‌های شروع حین اجرا
+    const aiBtn = $('#taxAutoTagAiBtn');
+    const detBtn = $('#taxAutoTagDetBtn');
+    const scopeSel = $('#taxBatchScopeSelect');
+    const passSel = $('#taxBatchPassesSelect');
+    if (aiBtn) aiBtn.disabled = true;
+    if (detBtn) detBtn.disabled = true;
+    if (scopeSel) scopeSel.disabled = true;
+    if (passSel) passSel.disabled = true;
+
+    try {
+      const qParams = new URLSearchParams({ scope, subjectId });
+      const queueRes = await api(`/api/admin/taxonomy/auto-tag-queue?${qParams.toString()}`);
+      const allIds = Array.isArray(queueRes.questionIds) ? queueRes.questionIds : [];
+
+      if (allIds.length === 0) {
+        showToast('در این دامنه هیچ سوالی برای برچسب‌گذاری وجود ندارد.', 'info');
+        adminTaxonomyState.autoTagging = false;
+        renderAdminTaxonomyQueueTab();
+        return;
+      }
+
+      const chunkSize = mode === 'ai' ? 6 : 100;
+      const chunks = [];
+      for (let i = 0; i < allIds.length; i += chunkSize) {
+        chunks.push(allIds.slice(i, i + chunkSize));
+      }
+
+      adminTaxonomyState.progress = {
+        running: true,
+        mode,
+        passes: mode === 'ai' ? passes : 1,
+        total: allIds.length,
+        done: 0,
+        chunkIndex: 0,
+        totalChunks: chunks.length,
+        currentSubject: 'در حال شروع بررسی...',
+        verified: 0,
+        pending: 0,
+        unmapped: 0,
+        consensus: 0,
+        corrected: 0,
+        fallbackCount: 0,
+        lastError: null,
+        finished: false,
+        cancelled: false
+      };
+      updateTaxProgressPanelDOM();
+
+      for (let ci = 0; ci < chunks.length; ci += 1) {
+        if (adminTaxonomyState.cancelRequested) {
+          adminTaxonomyState.progress.cancelled = true;
+          break;
+        }
+        adminTaxonomyState.progress.chunkIndex = ci + 1;
+        updateTaxProgressPanelDOM();
+
+        const chunkIds = chunks[ci];
+        try {
+          const res = await api('/api/admin/taxonomy/auto-tag', {
+            method: 'POST',
+            body: JSON.stringify({
+              mode,
+              passes,
+              scope,
+              subjectId,
+              questionIds: chunkIds
+            })
+          });
+
+          const p = adminTaxonomyState.progress;
+          p.done += Number(res.processedCount || chunkIds.length);
+          p.verified += Number(res.verifiedCount || 0);
+          p.pending += Number(res.pendingCount || 0);
+          p.unmapped += Number(res.unmappedCount || 0);
+          p.consensus += Number(res.consensusCount || 0);
+          p.corrected += Number(res.correctedInAuditCount || 0);
+          p.fallbackCount += Number(res.usedFallbackCount || 0);
+          if (res.fallbackError) p.lastError = res.fallbackError;
+
+          const firstItem = Array.isArray(res.items) && res.items[0];
+          if (firstItem?.subjectId) {
+            const subjObj = (state.subjects || []).find((x) => x.id === firstItem.subjectId);
+            p.currentSubject = subjObj ? subjObj.name : firstItem.subjectId;
+          }
+          updateTaxProgressPanelDOM();
+        } catch (chunkErr) {
+          adminTaxonomyState.progress.lastError = chunkErr.message || 'خطای موقت در پردازش دسته';
+          adminTaxonomyState.progress.done += chunkIds.length;
+          updateTaxProgressPanelDOM();
+        }
+      }
+
+      adminTaxonomyState.progress.running = false;
+      adminTaxonomyState.progress.finished = true;
+
+      if (state.adminOverview) {
+        state.adminOverview = await api('/api/admin/overview').catch(() => state.adminOverview);
+      }
+      syllabusState.stats = null;
+      adminTaxonomyState.draftSelections = {};
+
+      const p = adminTaxonomyState.progress;
+      showToast(
+        p.cancelled
+          ? `عملیات متوقف شد (${faNum(p.done)} از ${faNum(p.total)} سوال ذخیره شد).`
+          : `بررسی کامل ${faNum(p.done)} سوال به پایان رسید: ${faNum(p.verified)} تایید قطعی و ${faNum(p.corrected)} اصلاح در دور بازبینی.`,
+        p.cancelled ? 'info' : 'success'
+      );
+    } catch (err) {
+      showToast(err.message || 'خطا در اجرای موتور برچسب‌گذاری کامل.', 'error');
+    } finally {
+      adminTaxonomyState.autoTagging = false;
+      adminTaxonomyState.cancelRequested = false;
+      renderAdminTaxonomyQueueTab();
+    }
+  }
+
+  $('#taxAutoTagDetBtn')?.addEventListener('click', () => runFullBankAutoTag('deterministic'));
+  $('#taxAutoTagAiBtn')?.addEventListener('click', () => runFullBankAutoTag('ai'));
+
+  $('#taxPrevPage')?.addEventListener('click', () => {
+    if (adminTaxonomyState.page > 1) {
+      adminTaxonomyState.page -= 1;
+      renderAdminTaxonomyQueueTab();
+    }
+  });
+  $('#taxNextPage')?.addEventListener('click', () => {
+    if (d.pagination && adminTaxonomyState.page < d.pagination.totalPages) {
+      adminTaxonomyState.page += 1;
+      renderAdminTaxonomyQueueTab();
+    }
+  });
+
+  bindAdminTaxonomyCardEvents(body, idx);
+}
+
+function renderTaxSelectedChipsHtml(questionId, conceptIds, idx) {
+  if (!conceptIds || conceptIds.length === 0) {
+    return `<span class="tax-empty-tag">هیچ concept_id انتخاب نشده است — از پیشنهادها یا کادر جستجو انتخاب کنید.</span>`;
+  }
+  return conceptIds.map((cid) => {
+    const c = idx?.conceptMap?.get(cid);
+    return `
+      <span class="tax-sel-chip">
+        <code>${esc(cid)}</code>
+        <span>${esc(c ? c.title_fa : cid)}</span>
+        <button type="button" class="tax-sel-remove" data-tax-remove="${esc(questionId)}" data-cid="${esc(cid)}" aria-label="حذف ${esc(cid)}">×</button>
+      </span>
+    `;
+  }).join('');
+}
+
+function bindAdminTaxonomyCardEvents(root, idx) {
+  function refreshSelectedRow(qId) {
+    const holder = root.querySelector(`[data-tax-selected="${CSS.escape(qId)}"]`);
+    if (!holder) return;
+    holder.innerHTML = renderTaxSelectedChipsHtml(qId, adminTaxonomyState.draftSelections[qId] || [], idx);
+    holder.querySelectorAll('[data-tax-remove]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cid = btn.dataset.cid;
+        adminTaxonomyState.draftSelections[qId] = (adminTaxonomyState.draftSelections[qId] || []).filter((x) => x !== cid);
+        refreshSelectedRow(qId);
+      });
+    });
+  }
+
+  function addConceptToDraft(qId, cid) {
+    if (!idx.conceptMap.has(cid)) return;
+    const cur = adminTaxonomyState.draftSelections[qId] || [];
+    if (!cur.includes(cid)) {
+      adminTaxonomyState.draftSelections[qId] = [...cur, cid].slice(0, 5);
+      refreshSelectedRow(qId);
+    }
+  }
+
+  $$('[data-tax-remove]', root).forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const qId = btn.dataset.taxRemove;
+      const cid = btn.dataset.cid;
+      adminTaxonomyState.draftSelections[qId] = (adminTaxonomyState.draftSelections[qId] || []).filter((x) => x !== cid);
+      refreshSelectedRow(qId);
+    });
+  });
+
+  $$('[data-tax-add]', root).forEach((btn) => {
+    btn.addEventListener('click', () => addConceptToDraft(btn.dataset.taxAdd, btn.dataset.cid));
+  });
+
+  $$('[data-tax-search]', root).forEach((input) => {
+    const qId = input.dataset.taxSearch;
+    const subjId = input.dataset.subjectId;
+    const resultsBox = root.querySelector(`[data-tax-results="${CSS.escape(qId)}"]`);
+
+    input.addEventListener('input', () => {
+      const q = input.value.trim();
+      if (!q) {
+        resultsBox.innerHTML = '';
+        resultsBox.classList.add('hidden');
+        return;
+      }
+      // اولویت با سرفصل‌های همان درس، سپس کل ۴۶۷ مبحث
+      let hits = window.ResiProSyllabus.searchSyllabus(idx, q, { dbSubjectId: subjId, limit: 6 });
+      if (hits.length < 4) {
+        const globalHits = window.ResiProSyllabus.searchSyllabus(idx, q, { limit: 8 });
+        const seen = new Set(hits.map((h) => h.concept.concept_id));
+        for (const gh of globalHits) {
+          if (!seen.has(gh.concept.concept_id)) {
+            hits.push(gh);
+            seen.add(gh.concept.concept_id);
+          }
+        }
+      }
+      hits = hits.slice(0, 8);
+      if (hits.length === 0) {
+        resultsBox.innerHTML = `<div class="tax-picker-empty">شناسه معتبری با این کلیدواژه یافت نشد.</div>`;
+      } else {
+        resultsBox.innerHTML = hits.map((h) => `
+          <button type="button" class="tax-picker-opt" data-pick-cid="${esc(h.concept.concept_id)}">
+            <code>${esc(h.concept.concept_id)}</code>
+            <span>${esc(h.concept.title_fa)}</span>
+            <small>${esc(h.concept.subject_fa)}</small>
+          </button>
+        `).join('');
+        resultsBox.querySelectorAll('[data-pick-cid]').forEach((opt) => {
+          opt.addEventListener('click', () => {
+            addConceptToDraft(qId, opt.dataset.pickCid);
+            input.value = '';
+            resultsBox.innerHTML = '';
+            resultsBox.classList.add('hidden');
+          });
+        });
+      }
+      resultsBox.classList.remove('hidden');
+    });
+  });
+
+  $$('[data-tax-save]', root).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const qId = btn.dataset.taxSave;
+      const selectedIds = adminTaxonomyState.draftSelections[qId] || [];
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/admin/taxonomy/questions/${encodeURIComponent(qId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            conceptIds: selectedIds,
+            reviewStatus: selectedIds.length > 0 ? 'verified' : 'unmapped'
+          })
+        });
+        showToast(res.message || 'تگ سوال تایید شد.', 'success');
+        syllabusState.stats = null;
+        delete adminTaxonomyState.draftSelections[qId];
+        renderAdminTaxonomyQueueTab();
+      } catch (err) {
+        showToast(err.message || 'خطا در ذخیره تگ.', 'error');
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+// ================= استودیو تولید هوشمند درسنامه از درختواره سرفصل دوره ۵۴ (concept_id) =================
+const adminAiLessonState = {
+  open: false,
+  subjectCode: '',
+  chapterCode: '',
+  selectedConceptIds: [],
+  customNotes: '',
+  iranGuidelineText: '',
+  includeDdxTable: true,
+  cycle54Update: false,
+  isVip: false,
+  generating: false,
+  publishing: false,
+  generated: null, // { lesson, selectedConcepts, linkedQuestionsPreview, engineInfo }
+  lastPublishedLesson: null
+};
+
+function openAdminAiLessonStudioForConcept(conceptId) {
+  adminAiLessonState.open = true;
+  if (conceptId && syllabusState.index?.conceptMap?.has(conceptId)) {
+    const c = syllabusState.index.conceptMap.get(conceptId);
+    adminAiLessonState.subjectCode = c.subject_code;
+    adminAiLessonState.chapterCode = c.chapter_code;
+    adminAiLessonState.selectedConceptIds = [c.concept_id];
+  } else if (conceptId) {
+    adminAiLessonState.selectedConceptIds = [conceptId];
+  }
+  state.adminTab = 'lessons';
+  if (typeof navigate === 'function') {
+    navigate('admin');
+  }
+}
+
+async function renderAdminAiLessonStudio(hostEl) {
+  if (!hostEl) return;
+  if (!adminAiLessonState.open) {
+    hostEl.innerHTML = '';
+    return;
+  }
+
+  hostEl.innerHTML = `<div class="ai-lesson-studio"><div class="empty-state" style="padding:18px;"><span class="material-symbols-rounded">sync</span><p>در حال بارگذاری درختواره ۱۹ درس و ۴۶۷ concept_id دوره ۵۴...</p></div></div>`;
+
+  try {
+    await ensureSyllabusLoaded();
+  } catch (err) {
+    hostEl.innerHTML = `<div class="ai-lesson-studio"><p style="color:var(--rose-text);">${esc(err.message || 'خطا در بارگذاری درختواره.')}</p></div>`;
+    return;
+  }
+
+  const idx = syllabusState.index;
+  const subjects = idx.subjects || [];
+  if (!adminAiLessonState.subjectCode && subjects.length > 0) {
+    adminAiLessonState.subjectCode = subjects[0].subject_code;
+  }
+  // همگام‌سازی موضوع و فصل در صورت preselect
+  if (adminAiLessonState.selectedConceptIds.length > 0) {
+    const firstNode = idx.conceptMap.get(adminAiLessonState.selectedConceptIds[0]);
+    if (firstNode && !adminAiLessonState.subjectCode) {
+      adminAiLessonState.subjectCode = firstNode.subject_code;
+      adminAiLessonState.chapterCode = firstNode.chapter_code;
+    }
+  }
+
+  const activeSubject = subjects.find((s) => s.subject_code === adminAiLessonState.subjectCode) || subjects[0];
+  const chapters = activeSubject?.chapters || [];
+  if (!chapters.some((ch) => ch.chapter_code === adminAiLessonState.chapterCode)) {
+    adminAiLessonState.chapterCode = chapters[0]?.chapter_code || '';
+  }
+  const activeChapter = chapters.find((ch) => ch.chapter_code === adminAiLessonState.chapterCode) || chapters[0];
+  const chapterConcepts = activeChapter?.concepts || [];
+  const statsMap = syllabusState.stats?.byConcept || {};
+
+  const selectedNodes = adminAiLessonState.selectedConceptIds
+    .map((cid) => idx.conceptMap.get(cid))
+    .filter(Boolean);
+
+  const gen = adminAiLessonState.generated;
+  const lessonDraft = gen?.lesson || null;
+
+  hostEl.innerHTML = `
+    <div class="ai-lesson-studio">
+      <div class="als-head">
+        <div>
+          <strong class="als-title">
+            <span class="material-symbols-rounded" style="font-size:20px;color:var(--accent);">auto_stories</span>
+            استودیو تولید هوشمند درسنامه از درختواره سرفصل دوره ۵۴
+          </strong>
+          <p class="als-sub">
+            موضوع (درس)، زیرموضوع (فصل) و یک یا چند <code>concept_id</code> قفل‌شده را انتخاب کنید تا هوش مصنوعی درسنامه کامل در فرمت استاندارد اپلیکیشن (خلاصه، اقدام اول، درمان، نکات طلایی، تله طراح و جدول DDx) تولید کند.
+          </p>
+        </div>
+        <button type="button" class="icon-btn small" id="alsCloseStudioBtn" aria-label="بستن استودیو">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+
+      ${adminAiLessonState.lastPublishedLesson ? `
+        <div class="als-published-banner">
+          <div>
+            <strong>درسنامه «${esc(adminAiLessonState.lastPublishedLesson.title)}» با موفقیت منتشر شد!</strong>
+            <span>شناسه: <code>${esc(adminAiLessonState.lastPublishedLesson.id)}</code></span>
+          </div>
+          <button type="button" class="btn btn-primary small" id="alsOpenPublishedLessonBtn">مشاهده در بخش درسنامه‌ها</button>
+        </div>
+      ` : ''}
+
+      <div class="als-search-wrap">
+        <span class="material-symbols-rounded als-search-ico">search</span>
+        <input type="search" id="alsGlobalSearch" class="form-input als-search-input" placeholder="جستجوی سریع در کل ۴۶۷ مبحث و کلیدواژه (مثلاً: STEMI، سندرم نفروتیک، PED-NEO-001)..." autocomplete="off" />
+        <div id="alsGlobalSearchResults" class="als-search-results hidden"></div>
+      </div>
+
+      <div class="als-cascade-grid">
+        <label class="als-field">
+          <span>۱. انتخاب موضوع (درس رسمی دوره ۵۴ — ${faNum(subjects.length)} درس)</span>
+          <select id="alsSubjectSelect" class="form-input">
+            ${subjects.map((s) => `
+              <option value="${esc(s.subject_code)}" ${s.subject_code === activeSubject?.subject_code ? 'selected' : ''}>
+                [${esc(s.subject_code)}] ${esc(s.subject_fa)} (${faNum(s.chapters.length)} فصل)
+              </option>
+            `).join('')}
+          </select>
+        </label>
+
+        <label class="als-field">
+          <span>۲. انتخاب زیرموضوع (فصل — ${faNum(chapters.length)} فصل)</span>
+          <select id="alsChapterSelect" class="form-input">
+            ${chapters.map((ch) => `
+              <option value="${esc(ch.chapter_code)}" ${ch.chapter_code === activeChapter?.chapter_code ? 'selected' : ''}>
+                ${esc(ch.title_fa || ch.chapter_fa || ch.chapter_code)} (${faNum(ch.concepts.length)} میکرومبحث)
+              </option>
+            `).join('')}
+          </select>
+        </label>
+      </div>
+
+      <div class="als-concepts-section">
+        <div class="als-sec-label">
+          <span>۳. انتخاب میکرومبحث (<code>concept_id</code>) — قابل انتخاب تا ۵ مبحث هم‌زمان:</span>
+          <span class="als-chapter-src">${esc(activeChapter?.official_source || activeSubject?.official_source || '')}</span>
+        </div>
+        <div class="als-concept-grid" id="alsConceptsGrid">
+          ${chapterConcepts.map((c) => {
+            const isSel = adminAiLessonState.selectedConceptIds.includes(c.concept_id);
+            const st = statsMap[c.concept_id] || { totalQuestions: 0, totalLessons: 0 };
+            const wCls = c.exam_weight_hint === 'high' ? 'is-high' : (c.exam_weight_hint === 'medium' ? 'is-med' : 'is-low');
+            const wLbl = c.exam_weight_hint === 'high' ? 'پرتکرار' : (c.exam_weight_hint === 'medium' ? 'متوسط' : 'پایه');
+            return `
+              <button type="button" class="als-concept-card ${isSel ? 'is-selected' : ''}" data-als-toggle-cid="${esc(c.concept_id)}">
+                <div class="als-concept-top">
+                  <code>${esc(c.concept_id)}</code>
+                  <span class="als-weight-badge ${wCls}">${wLbl}</span>
+                </div>
+                <div class="als-concept-fa">${esc(c.title_fa)}</div>
+                <div class="als-concept-en">${esc(c.title_en)}</div>
+                <div class="als-concept-meta tabular-nums">
+                  <span>${faNum(st.totalQuestions || 0)} تست</span>
+                  <span>·</span>
+                  <span>${faNum(st.totalLessons || 0)} درسنامه</span>
+                </div>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </div>
+
+      <div class="als-selected-tray">
+        <div class="als-sec-label">
+          <span>مباحث انتخاب‌شده برای تولید درسنامه (${faNum(selectedNodes.length)} از ۵):</span>
+          ${selectedNodes.length ? `<button type="button" class="als-clear-link" id="alsClearSelectedBtn">پاک‌کردن انتخاب‌ها</button>` : ''}
+        </div>
+        <div class="als-selected-chips">
+          ${selectedNodes.length === 0 ? `
+            <span class="tax-empty-tag">روی یکی از کارت‌های میکرومبحث بالا کلیک کنید یا از کادر جستجو یک concept_id انتخاب کنید.</span>
+          ` : selectedNodes.map((c) => `
+            <span class="tax-sel-chip">
+              <code>${esc(c.concept_id)}</code>
+              <span>${esc(c.title_fa)}</span>
+              <button type="button" class="tax-sel-remove" data-als-remove-cid="${esc(c.concept_id)}" aria-label="حذف ${esc(c.concept_id)}">×</button>
+            </span>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="als-options-row">
+        <label class="als-check"><input type="checkbox" id="alsOptDdx" ${adminAiLessonState.includeDdxTable ? 'checked' : ''} /><span>تولید جدول تشخیص افتراقی (DDx Table)</span></label>
+        <label class="als-check"><input type="checkbox" id="alsOptC54" ${adminAiLessonState.cycle54Update ? 'checked' : ''} /><span>نشان تغییرات دوره ۵۴</span></label>
+        <label class="als-check"><input type="checkbox" id="alsOptVip" ${adminAiLessonState.isVip ? 'checked' : ''} /><span>درسنامه ویژه VIP</span></label>
+      </div>
+
+      <div class="als-notes-grid">
+        <label class="als-field">
+          <span>متن منبع یا نکات دلخواه ادمین برای تمرکز بیشتر (اختیاری)</span>
+          <textarea id="alsCustomNotes" class="form-input" rows="2" placeholder="مثلاً: روی الگوریتم درمان در بارداری یا تغییرات هریسون ۲۲ تمرکز شود...">${esc(adminAiLessonState.customNotes)}</textarea>
+        </label>
+        <label class="als-field">
+          <span>پروتکل بومی وزارت بهداشت ایران (اختیاری — اولویت اول)</span>
+          <textarea id="alsIranNotes" class="form-input" rows="2" placeholder="در صورت وجود تفاوت در دستورالعمل کشوری ایران اینجا وارد کنید...">${esc(adminAiLessonState.iranGuidelineText)}</textarea>
+        </label>
+      </div>
+
+      <div class="als-gen-actions">
+        <button type="button" class="btn btn-primary btn-full" id="alsGenerateBtn" ${adminAiLessonState.generating || selectedNodes.length === 0 ? 'disabled' : ''}>
+          <span class="material-symbols-rounded" style="font-size:19px;">auto_awesome</span>
+          ${adminAiLessonState.generating ? 'در حال تولید درسنامه استاندارد با هوش مصنوعی...' : 'تولید درسنامه با هوش مصنوعی (فرمت استاندارد نرم‌افزار)'}
+        </button>
+      </div>
+
+      ${lessonDraft ? `
+        <div class="als-preview-box" id="alsPreviewBox">
+          <div class="als-preview-head">
+            <div>
+              <strong>پیش‌نمایش کامل و قابل ویرایش درسنامه تولیدشده</strong>
+              <div class="als-preview-sub">
+                موتور: ${esc(gen.engineInfo?.model || 'AI')} · قفل‌شده روی: ${lessonDraft.conceptIds.map((cid) => `<code>${esc(cid)}</code>`).join(' ')}
+              </div>
+            </div>
+            <button type="button" class="btn btn-ghost small" id="alsClearDraftBtn">پاک‌کردن پیش‌نمایش</button>
+          </div>
+
+          <div class="als-preview-form">
+            <div class="als-cascade-grid">
+              <label class="als-field">
+                <span>عنوان درسنامه</span>
+                <input type="text" id="alsEditTitle" class="form-input" value="${esc(lessonDraft.title)}" />
+              </label>
+              <label class="als-field">
+                <span>زیرمبحث</span>
+                <input type="text" id="alsEditSubtopic" class="form-input" value="${esc(lessonDraft.subtopic)}" />
+              </label>
+            </div>
+
+            <div class="als-cascade-grid">
+              <label class="als-field">
+                <span>رفرنس علمی دوره ۵۴</span>
+                <input type="text" id="alsEditRef" class="form-input" value="${esc(lessonDraft.reference)}" />
+              </label>
+              <label class="als-field">
+                <span>زمان مطالعه (دقیقه)</span>
+                <input type="number" id="alsEditMinutes" class="form-input" min="2" max="30" value="${esc(String(lessonDraft.readMinutes || 6))}" />
+              </label>
+            </div>
+
+            <label class="als-field">
+              <span>خلاصه بالینی (Summary)</span>
+              <textarea id="alsEditSummary" class="form-input" rows="3">${esc(lessonDraft.summary)}</textarea>
+            </label>
+
+            <div class="als-cascade-grid">
+              <label class="als-field">
+                <span>بهترین اقدام اول (First Step)</span>
+                <textarea id="alsEditFirstStep" class="form-input" rows="2">${esc(lessonDraft.firstStep)}</textarea>
+              </label>
+              <label class="als-field">
+                <span>خط اول درمان قطعی (Best Treatment)</span>
+                <textarea id="alsEditBestTx" class="form-input" rows="2">${esc(lessonDraft.bestTreatment)}</textarea>
+              </label>
+            </div>
+
+            <label class="als-field">
+              <span>نکات طلایی کنکور دستیاری (هر خط یک نکته)</span>
+              <textarea id="alsEditPearls" class="form-input" rows="5">${esc((lessonDraft.pearls || []).join('\n'))}</textarea>
+            </label>
+
+            <label class="als-field">
+              <span>تله طراح سوال (Exam Trap)</span>
+              <textarea id="alsEditTrap" class="form-input" rows="2">${esc(lessonDraft.trap)}</textarea>
+            </label>
+
+            ${lessonDraft.ddxTable && lessonDraft.ddxTable.headers?.length ? `
+              <div class="als-ddx-preview">
+                <div class="als-sec-label">
+                  <span>جدول تشخیص افتراقی / مقایسه‌ای (DDx Table — آماده نمایش در بخش درسنامه‌ها)</span>
+                  <label class="als-check"><input type="checkbox" id="alsKeepDdx" checked /><span>ذخیره جدول همراه درسنامه</span></label>
+                </div>
+                <div class="ddx-wrap">
+                  <table class="analytics-table">
+                    <thead>
+                      <tr>${lessonDraft.ddxTable.headers.map((h) => `<th>${esc(h)}</th>`).join('')}</tr>
+                    </thead>
+                    <tbody>
+                      ${(lessonDraft.ddxTable.rows || []).map((row) => `
+                        <tr>${row.map((cell) => `<td>${esc(cell)}</td>`).join('')}</tr>
+                      `).join('')}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ` : ''}
+
+            ${gen.linkedQuestionsPreview?.length ? `
+              <div class="als-linked-qs">
+                <div class="als-sec-label"><span>سوالات متصل‌شده خودکار از بانک نرم‌افزار (${faNum(gen.linkedQuestionsPreview.length)} سوال):</span></div>
+                <div class="als-linked-qs-list">
+                  ${gen.linkedQuestionsPreview.map((q) => `
+                    <div class="als-linked-q-item">
+                      <code>${esc(q.id)}</code>
+                      <span>(${esc(q.year)}) ${esc(q.stemPreview)}</span>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            ` : ''}
+
+            <div class="als-publish-bar">
+              <button type="button" class="btn btn-emerald" style="flex:1;" id="alsPublishBtn" ${adminAiLessonState.publishing ? 'disabled' : ''}>
+                <span class="material-symbols-rounded" style="font-size:19px;">publish</span>
+                ${adminAiLessonState.publishing ? 'در حال انتشار در پایگاه‌داده...' : 'انتشار نهایی در بخش درسنامه‌ها'}
+              </button>
+              <button type="button" class="btn btn-ghost" id="alsRegenerateBtn" ${adminAiLessonState.generating ? 'disabled' : ''}>تولید مجدد</button>
+            </div>
+          </div>
+        </div>
+      ` : ''}
+    </div>
+  `;
+
+  // رویدادهای استودیو
+  $('#alsCloseStudioBtn', hostEl)?.addEventListener('click', () => {
+    adminAiLessonState.open = false;
+    hostEl.innerHTML = '';
+  });
+
+  $('#alsOpenPublishedLessonBtn', hostEl)?.addEventListener('click', () => {
+    const lid = adminAiLessonState.lastPublishedLesson?.id;
+    if (!lid) return;
+    if (typeof openLessonReader === 'function') {
+      openLessonReader(lid);
+    } else {
+      state.selectedLessonId = lid;
+      navigate('lesson-reader');
+    }
+  });
+
+  $('#alsSubjectSelect', hostEl)?.addEventListener('change', (e) => {
+    adminAiLessonState.subjectCode = e.target.value;
+    adminAiLessonState.chapterCode = '';
+    renderAdminAiLessonStudio(hostEl);
+  });
+
+  $('#alsChapterSelect', hostEl)?.addEventListener('change', (e) => {
+    adminAiLessonState.chapterCode = e.target.value;
+    renderAdminAiLessonStudio(hostEl);
+  });
+
+  $$('[data-als-toggle-cid]', hostEl).forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cid = btn.dataset.alsToggleCid;
+      const cur = adminAiLessonState.selectedConceptIds;
+      if (cur.includes(cid)) {
+        adminAiLessonState.selectedConceptIds = cur.filter((x) => x !== cid);
+      } else if (cur.length >= 5) {
+        showToast('حداکثر ۵ میکرومبحث (concept_id) را می‌توانید در یک درسنامه ترکیب کنید.', 'info');
+        return;
+      } else {
+        adminAiLessonState.selectedConceptIds = [...cur, cid];
+      }
+      renderAdminAiLessonStudio(hostEl);
+    });
+  });
+
+  $$('[data-als-remove-cid]', hostEl).forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cid = btn.dataset.alsRemoveCid;
+      adminAiLessonState.selectedConceptIds = adminAiLessonState.selectedConceptIds.filter((x) => x !== cid);
+      renderAdminAiLessonStudio(hostEl);
+    });
+  });
+
+  $('#alsClearSelectedBtn', hostEl)?.addEventListener('click', () => {
+    adminAiLessonState.selectedConceptIds = [];
+    renderAdminAiLessonStudio(hostEl);
+  });
+
+  // جستجوی زنده روی کل ۴۶۷ مبحث
+  const searchInput = $('#alsGlobalSearch', hostEl);
+  const searchResults = $('#alsGlobalSearchResults', hostEl);
+  searchInput?.addEventListener('input', () => {
+    const q = searchInput.value.trim();
+    if (!q) {
+      searchResults.innerHTML = '';
+      searchResults.classList.add('hidden');
+      return;
+    }
+    const hits = window.ResiProSyllabus.searchSyllabus(idx, q, { limit: 8 });
+    if (!hits.length) {
+      searchResults.innerHTML = `<div class="tax-picker-empty">مبحثی با این کلیدواژه در سرفصل دوره ۵۴ یافت نشد.</div>`;
+    } else {
+      searchResults.innerHTML = hits.map((h) => `
+        <button type="button" class="tax-picker-opt" data-als-pick-hit="${esc(h.concept.concept_id)}">
+          <code>${esc(h.concept.concept_id)}</code>
+          <span>${esc(h.concept.title_fa)}</span>
+          <small>${esc(h.concept.subject_fa)} · ${esc(h.concept.chapter_fa)}</small>
+        </button>
+      `).join('');
+      searchResults.querySelectorAll('[data-als-pick-hit]').forEach((opt) => {
+        opt.addEventListener('click', () => {
+          const cid = opt.dataset.alsPickHit;
+          const node = idx.conceptMap.get(cid);
+          if (node) {
+            adminAiLessonState.subjectCode = node.subject_code;
+            adminAiLessonState.chapterCode = node.chapter_code;
+            if (!adminAiLessonState.selectedConceptIds.includes(cid)) {
+              adminAiLessonState.selectedConceptIds = [...adminAiLessonState.selectedConceptIds, cid].slice(0, 5);
+            }
+          }
+          renderAdminAiLessonStudio(hostEl);
+        });
+      });
+    }
+    searchResults.classList.remove('hidden');
+  });
+
+  $('#alsOptDdx', hostEl)?.addEventListener('change', (e) => { adminAiLessonState.includeDdxTable = e.target.checked; });
+  $('#alsOptC54', hostEl)?.addEventListener('change', (e) => { adminAiLessonState.cycle54Update = e.target.checked; });
+  $('#alsOptVip', hostEl)?.addEventListener('change', (e) => { adminAiLessonState.isVip = e.target.checked; });
+  $('#alsCustomNotes', hostEl)?.addEventListener('input', (e) => { adminAiLessonState.customNotes = e.target.value; });
+  $('#alsIranNotes', hostEl)?.addEventListener('input', (e) => { adminAiLessonState.iranGuidelineText = e.target.value; });
+
+  async function triggerGenerateLesson() {
+    if (adminAiLessonState.generating || adminAiLessonState.selectedConceptIds.length === 0) return;
+    adminAiLessonState.generating = true;
+    adminAiLessonState.lastPublishedLesson = null;
+    renderAdminAiLessonStudio(hostEl);
+    try {
+      const res = await api('/api/admin/ai/generate-lesson', {
+        method: 'POST',
+        body: JSON.stringify({
+          conceptIds: adminAiLessonState.selectedConceptIds,
+          customNotes: adminAiLessonState.customNotes,
+          iranGuidelineText: adminAiLessonState.iranGuidelineText,
+          includeDdxTable: adminAiLessonState.includeDdxTable,
+          cycle54Update: adminAiLessonState.cycle54Update,
+          isVip: adminAiLessonState.isVip
+        })
+      });
+      adminAiLessonState.generated = res;
+      showToast(res.message || 'درسنامه استاندارد با موفقیت تولید شد.', 'success');
+    } catch (err) {
+      showToast(err.message || 'خطا در تولید درسنامه با هوش مصنوعی.', 'error');
+    } finally {
+      adminAiLessonState.generating = false;
+      renderAdminAiLessonStudio(hostEl);
+      $('#alsPreviewBox', hostEl)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+
+  $('#alsGenerateBtn', hostEl)?.addEventListener('click', triggerGenerateLesson);
+  $('#alsRegenerateBtn', hostEl)?.addEventListener('click', triggerGenerateLesson);
+
+  $('#alsClearDraftBtn', hostEl)?.addEventListener('click', () => {
+    adminAiLessonState.generated = null;
+    renderAdminAiLessonStudio(hostEl);
+  });
+
+  $('#alsPublishBtn', hostEl)?.addEventListener('click', async () => {
+    if (!adminAiLessonState.generated?.lesson || adminAiLessonState.publishing) return;
+    const base = adminAiLessonState.generated.lesson;
+    const title = ($('#alsEditTitle', hostEl)?.value || '').trim();
+    const subtopic = ($('#alsEditSubtopic', hostEl)?.value || '').trim();
+    const reference = ($('#alsEditRef', hostEl)?.value || '').trim();
+    const readMinutes = parseInt($('#alsEditMinutes', hostEl)?.value, 10) || base.readMinutes || 6;
+    const summary = ($('#alsEditSummary', hostEl)?.value || '').trim();
+    const firstStep = ($('#alsEditFirstStep', hostEl)?.value || '').trim();
+    const bestTreatment = ($('#alsEditBestTx', hostEl)?.value || '').trim();
+    const pearls = ($('#alsEditPearls', hostEl)?.value || '').split('\n').map((x) => x.trim()).filter(Boolean);
+    const trap = ($('#alsEditTrap', hostEl)?.value || '').trim();
+    const keepDdx = $('#alsKeepDdx', hostEl) ? $('#alsKeepDdx', hostEl).checked : Boolean(base.ddxTable);
+
+    if (!title || !summary) {
+      showToast('عنوان و خلاصه بالینی درسنامه نمی‌تواند خالی باشد.', 'error');
+      return;
+    }
+
+    adminAiLessonState.publishing = true;
+    renderAdminAiLessonStudio(hostEl);
+    try {
+      const payload = {
+        subjectId: base.subjectId,
+        subtopic: subtopic || base.subtopic,
+        title,
+        readMinutes,
+        cycle54Update: adminAiLessonState.cycle54Update,
+        isVip: adminAiLessonState.isVip,
+        reference: reference || base.reference,
+        summary,
+        firstStep,
+        bestTreatment,
+        pearls,
+        trap,
+        ddxTable: keepDdx ? base.ddxTable : null,
+        linkedQuestionIds: base.linkedQuestionIds || [],
+        conceptIds: base.conceptIds
+      };
+      const res = await api('/api/admin/lessons', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+      adminAiLessonState.lastPublishedLesson = res.lesson || { id: '', title };
+      adminAiLessonState.generated = null;
+      syllabusState.stats = null;
+      showToast('درسنامه با موفقیت در اپلیکیشن منتشر و به درختواره متصل شد.', 'success');
+      if (typeof bootstrapApp === 'function') bootstrapApp({ silent: true });
+      if (typeof renderAdminLessonsTab === 'function') renderAdminLessonsTab();
+    } catch (err) {
+      showToast(err.message || 'خطا در انتشار درسنامه.', 'error');
+      adminAiLessonState.publishing = false;
+      renderAdminAiLessonStudio(hostEl);
+    } finally {
+      adminAiLessonState.publishing = false;
+    }
+  });
+}
+
+
+

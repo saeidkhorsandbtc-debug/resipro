@@ -1,12 +1,14 @@
-const CACHE_NAME = 'resipro-v10-cache';
+const CACHE_NAME = 'resipro-v12-cache';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
-  '/styles.css?v=4.5',
-  '/icons.js?v=4.5',
-  '/question-importer.js?v=4.5',
-  '/app.js?v=4.5',
-  '/features.js?v=4.5',
+  '/styles.css?v=4.7',
+  '/icons.js?v=4.7',
+  '/syllabus-engine.js?v=4.7',
+  '/question-importer.js?v=4.7',
+  '/app.js?v=4.7',
+  '/features.js?v=4.7',
+  '/assets/aistudio/syllabus_cycle54_58ed0ca4.json',
   '/manifest.json',
   '/icon.svg',
   '/icon-192.png',

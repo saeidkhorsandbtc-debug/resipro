@@ -754,6 +754,14 @@
 
     if (diffParsed.changed) fixes.push(`سطح سختی به «${diffParsed.value}» نرمال‌سازی شد`);
 
+    const rawConceptsVal = pickField(raw, ['concept_ids', 'conceptIds', 'concept_id', 'conceptId', 'مفاهیم', 'کد_مبحث']).value
+      ?? (raw.taxonomy && typeof raw.taxonomy === 'object' ? (raw.taxonomy.concept_ids || raw.taxonomy.conceptIds || raw.taxonomy.concept_id) : undefined);
+    const extractedConceptIds = Array.isArray(rawConceptsVal)
+      ? rawConceptsVal.map((x) => String(x || '').trim().toUpperCase()).filter(Boolean)
+      : (typeof rawConceptsVal === 'string' && rawConceptsVal.trim()
+        ? rawConceptsVal.split(/[,;\s]+/).map((x) => x.trim().toUpperCase()).filter(Boolean)
+        : []);
+
     const normalized = {
       subjectId: resolvedSubj.id,
       subtopic: extractedSubtopic || 'عمومی',
@@ -767,7 +775,8 @@
       trapNote: extractedTrap,
       imageUrl: imgPicked.value !== undefined && typeof imgPicked.value !== 'object' ? String(imgPicked.value).trim() : '',
       isVip: vipParsed.value,
-      cycle54Tag: c54Parsed.value
+      cycle54Tag: c54Parsed.value,
+      conceptIds: extractedConceptIds
     };
 
     if (errors.length > 0) {

@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const bcrypt = require('bcryptjs');
 const { withTransaction } = require('./pool');
 const {
@@ -9,6 +11,21 @@ const {
   QUESTIONS,
   DEFAULT_COUPONS
 } = require('../data/seed');
+const {
+  createSyllabusIndex,
+  autoTagRecordClosedSet
+} = require('../public/syllabus-engine');
+
+const SYLLABUS_FILE_PATH = path.join(__dirname, '..', 'public', 'assets', 'aistudio', 'syllabus_cycle54_58ed0ca4.json');
+let _cachedSyllabusIndex = null;
+
+function getServerSyllabusIndex() {
+  if (!_cachedSyllabusIndex) {
+    const raw = JSON.parse(fs.readFileSync(SYLLABUS_FILE_PATH, 'utf8'));
+    _cachedSyllabusIndex = createSyllabusIndex(raw);
+  }
+  return _cachedSyllabusIndex;
+}
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS app_meta (
@@ -236,6 +253,32 @@ CREATE TABLE IF NOT EXISTS study_capsules (
 );
 CREATE INDEX IF NOT EXISTS idx_study_capsules_subject ON study_capsules(subject_id);
 CREATE INDEX IF NOT EXISTS idx_study_capsules_concept ON study_capsules(concept_id);
+
+-- ================= Cycle 54 Taxonomy Schema Extensions (Non-Destructive) =================
+ALTER TABLE questions ADD COLUMN IF NOT EXISTS concept_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE questions ADD COLUMN IF NOT EXISTS mapping_confidence REAL NOT NULL DEFAULT 0;
+ALTER TABLE questions ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'unmapped';
+CREATE INDEX IF NOT EXISTS idx_questions_review_status ON questions(review_status);
+
+ALTER TABLE lessons ADD COLUMN IF NOT EXISTS concept_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE lessons ADD COLUMN IF NOT EXISTS mapping_confidence REAL NOT NULL DEFAULT 0;
+ALTER TABLE lessons ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'unmapped';
+
+ALTER TABLE study_capsules ADD COLUMN IF NOT EXISTS concept_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE study_capsules ADD COLUMN IF NOT EXISTS mapping_confidence REAL NOT NULL DEFAULT 0;
+ALTER TABLE study_capsules ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'unmapped';
+
+CREATE TABLE IF NOT EXISTS user_concept_progress (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  concept_id TEXT NOT NULL,
+  attempts INT NOT NULL DEFAULT 0,
+  correct_count INT NOT NULL DEFAULT 0,
+  mastery_pct SMALLINT NOT NULL DEFAULT 0,
+  last_practiced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, concept_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ucp_user ON user_concept_progress(user_id);
+CREATE INDEX IF NOT EXISTS idx_ucp_concept ON user_concept_progress(concept_id);
 `;
 
 function getTehranDateString() {
@@ -373,8 +416,137 @@ async function initDatabase() {
         );
       }
     }
+    // 10. Non-Destructive Cycle 54 Taxonomy Migration (idempotent; preserves all legacy records)
+    await migrateTaxonomyData(client);
   });
   console.log('✅ PostgreSQL schema initialized and verified.');
 }
 
-module.exports = { initDatabase, getTehranDateString };
+async function migrateTaxonomyData(client) {
+  const { rows: migFlag } = await client.query(`SELECT value FROM app_meta WHERE key = 'taxonomy_cycle54_migrated_v1'`);
+  if (migFlag.length > 0) return { skipped: true };
+
+  const syllabusIndex = getServerSyllabusIndex();
+  let migratedQuestions = 0;
+  let migratedLessons = 0;
+  let migratedCapsules = 0;
+
+  // 1) سوالات قدیمی با concept_ids خالی
+  const qRes = await client.query(`
+    SELECT id, subject_id, subtopic, stem, options, explanation, reference, concept_ids, review_status
+    FROM questions
+    WHERE jsonb_array_length(concept_ids) = 0
+  `);
+  for (const q of qRes.rows) {
+    const tagged = autoTagRecordClosedSet(syllabusIndex, {
+      subjectId: q.subject_id,
+      subtopic: q.subtopic,
+      stem: q.stem,
+      options: Array.isArray(q.options) ? q.options : [],
+      explanation: q.explanation,
+      reference: q.reference
+    });
+    await client.query(
+      `UPDATE questions
+       SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3
+       WHERE id = $4`,
+      [JSON.stringify(tagged.concept_ids), tagged.mapping_confidence, tagged.review_status, q.id]
+    );
+    migratedQuestions += 1;
+  }
+
+  // 2) درسنامه‌های قدیمی با concept_ids خالی
+  const lRes = await client.query(`
+    SELECT id, subject_id, subtopic, title, summary, first_step, best_treatment, reference, concept_ids
+    FROM lessons
+    WHERE jsonb_array_length(concept_ids) = 0
+  `);
+  for (const l of lRes.rows) {
+    const tagged = autoTagRecordClosedSet(syllabusIndex, {
+      subjectId: l.subject_id,
+      subtopic: l.subtopic,
+      title: l.title,
+      summary: `${l.summary || ''} ${l.first_step || ''} ${l.best_treatment || ''}`,
+      reference: l.reference
+    });
+    await client.query(
+      `UPDATE lessons
+       SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3
+       WHERE id = $4`,
+      [JSON.stringify(tagged.concept_ids), tagged.mapping_confidence, tagged.review_status, l.id]
+    );
+    migratedLessons += 1;
+  }
+
+  // 3) کپسول‌های مطالعاتی قدیمی با concept_ids خالی
+  const cRes = await client.query(`
+    SELECT id, concept_id, subject_id, micro_topic, title, summary, reference, concept_ids
+    FROM study_capsules
+    WHERE jsonb_array_length(concept_ids) = 0
+  `);
+  for (const c of cRes.rows) {
+    const tagged = autoTagRecordClosedSet(syllabusIndex, {
+      subjectId: c.subject_id,
+      subtopic: c.micro_topic,
+      title: c.title,
+      summary: c.summary,
+      reference: c.reference,
+      explicitConceptIds: syllabusIndex.conceptMap.has(String(c.concept_id || '').toUpperCase())
+        ? [String(c.concept_id).toUpperCase()]
+        : []
+    });
+    await client.query(
+      `UPDATE study_capsules
+       SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3
+       WHERE id = $4`,
+      [JSON.stringify(tagged.concept_ids), tagged.mapping_confidence, tagged.review_status, c.id]
+    );
+    migratedCapsules += 1;
+  }
+
+  // 4) همگام‌سازی غیرمخرب پیشرفت کاربر از user_question_progress به user_concept_progress
+  const progRes = await client.query(`
+    SELECT p.user_id, p.is_correct, p.answered_at, q.concept_ids
+    FROM user_question_progress p
+    JOIN questions q ON q.id = p.question_id
+    WHERE p.answered_at IS NOT NULL AND jsonb_array_length(q.concept_ids) > 0
+  `);
+  const agg = new Map();
+  for (const row of progRes.rows) {
+    const ids = Array.isArray(row.concept_ids) ? row.concept_ids : [];
+    for (const cid of ids) {
+      if (!syllabusIndex.conceptMap.has(cid)) continue;
+      const key = `${row.user_id}::${cid}`;
+      const cur = agg.get(key) || { userId: row.user_id, conceptId: cid, attempts: 0, correct: 0 };
+      cur.attempts += 1;
+      if (row.is_correct) cur.correct += 1;
+      agg.set(key, cur);
+    }
+  }
+  for (const entry of agg.values()) {
+    const masteryPct = entry.attempts > 0 ? Math.round((entry.correct / entry.attempts) * 100) : 0;
+    await client.query(
+      `INSERT INTO user_concept_progress (user_id, concept_id, attempts, correct_count, mastery_pct, last_practiced_at)
+       VALUES ($1, $2, $3, $4, $5, NOW())
+       ON CONFLICT (user_id, concept_id) DO UPDATE SET
+         attempts = GREATEST(user_concept_progress.attempts, EXCLUDED.attempts),
+         correct_count = GREATEST(user_concept_progress.correct_count, EXCLUDED.correct_count),
+         mastery_pct = EXCLUDED.mastery_pct`,
+      [entry.userId, entry.conceptId, entry.attempts, entry.correct, masteryPct]
+    );
+  }
+
+  await client.query(
+    `INSERT INTO app_meta (key, value) VALUES ('taxonomy_cycle54_migrated_v1', $1::jsonb) ON CONFLICT (key) DO NOTHING`,
+    [JSON.stringify({
+      migratedAt: new Date().toISOString(),
+      migratedQuestions,
+      migratedLessons,
+      migratedCapsules
+    })]
+  );
+
+  return { skipped: false, migratedQuestions, migratedLessons, migratedCapsules };
+}
+
+module.exports = { initDatabase, getTehranDateString, getServerSyllabusIndex, migrateTaxonomyData };

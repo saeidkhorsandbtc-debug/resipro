@@ -10,7 +10,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const { query, withTransaction } = require('./db/pool');
-const { initDatabase, getTehranDateString } = require('./db/schema');
+const { initDatabase, getTehranDateString, getServerSyllabusIndex } = require('./db/schema');
 const { computeStemHash } = require('./data/seed');
 const {
   MINDMAPS,
@@ -26,6 +26,16 @@ const {
 } = require('./lib/analytics-engine');
 const { analyzeQuestionsBatch } = require('./public/question-importer');
 const {
+  CONCEPT_ID_REGEX,
+  REVIEW_CONFIDENCE_THRESHOLD,
+  VALID_REVIEW_STATUSES,
+  validateConceptIds,
+  autoTagRecordClosedSet,
+  determineReviewStatus,
+  computeConceptPriority,
+  getRoutedSubjectCodes
+} = require('./public/syllabus-engine');
+const {
   ALLOWED_AUTO_MODELS,
   validateSafeHttpsUrl,
   sanitizeAiConfig,
@@ -35,8 +45,55 @@ const {
   testAiConnection,
   sanitizeConceptId,
   normalizeStudyCapsulePayload,
-  generateStudyCapsule
+  generateStudyCapsule,
+  aiAutoTagQuestionClosedSet,
+  aiAutoTagBatchMultiPass,
+  generateStructuredLessonForConcept
 } = require('./lib/ai-question-engine');
+
+function resolveRecordTaxonomy(input, { strictExplicit = false } = {}) {
+  const idx = getServerSyllabusIndex();
+  const explicitRaw = input.conceptIds ?? input.concept_ids;
+  const hasExplicitField = explicitRaw !== undefined && explicitRaw !== null;
+  if (hasExplicitField) {
+    const arr = Array.isArray(explicitRaw)
+      ? explicitRaw
+      : (typeof explicitRaw === 'string' && explicitRaw.trim() ? explicitRaw.split(/[,;\s]+/) : []);
+    if (arr.length > 0) {
+      const { validIds, rejectedIds } = validateConceptIds(arr, idx);
+      if (strictExplicit && rejectedIds.length > 0) {
+        const err = new Error(`شناسه(های) نامعتبر خارج از سرفصل قفل‌شده دوره ۵۴: ${rejectedIds.join(', ')}`);
+        err.status = 400;
+        throw err;
+      }
+      if (validIds.length > 0) {
+        const conf = Number.isFinite(Number(input.mappingConfidence ?? input.mapping_confidence))
+          ? Math.max(0, Math.min(1, Number(input.mappingConfidence ?? input.mapping_confidence)))
+          : 0.96;
+        const explicitStatus = VALID_REVIEW_STATUSES.includes(input.reviewStatus || input.review_status)
+          ? (input.reviewStatus || input.review_status)
+          : determineReviewStatus(validIds, conf);
+        return {
+          concept_ids: validIds.slice(0, 5),
+          mapping_confidence: Number(conf.toFixed(3)),
+          review_status: explicitStatus
+        };
+      }
+    } else if (strictExplicit) {
+      return {
+        concept_ids: [],
+        mapping_confidence: 0,
+        review_status: 'unmapped'
+      };
+    }
+  }
+  const auto = autoTagRecordClosedSet(idx, input);
+  return {
+    concept_ids: auto.concept_ids,
+    mapping_confidence: auto.mapping_confidence,
+    review_status: auto.review_status
+  };
+}
 
 const app = express();
 app.set('trust proxy', 1);
@@ -286,6 +343,14 @@ const aiLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'تعداد درخواست‌های استاد هوشمند در دقیقه به سقف رسید. کمی صبر کنید.' }
+});
+
+const adminBatchLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 400,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'سقف درخواست‌های دسته‌ای ادمین در ۱۵ دقیقه به پایان رسید. کمی صبر کنید.' }
 });
 
 const paymentLimiter = rateLimit({
@@ -785,7 +850,24 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
     let title = String(req.body.title || '').trim();
     let stageMeta = null;
 
-    if (source === 'single' && questionId) {
+    if (source === 'concept' && req.body.conceptId) {
+      const idx = getServerSyllabusIndex();
+      const cid = String(req.body.conceptId || '').trim().toUpperCase();
+      if (!CONCEPT_ID_REGEX.test(cid) || !idx.conceptMap.has(cid)) {
+        return res.status(400).json({ error: 'شناسه میکرومبحث (concept_id) در سرفصل دوره ۵۴ معتبر نیست.' });
+      }
+      const concept = idx.conceptMap.get(cid);
+      const r = await query(`
+        SELECT q.*, ${pCols}
+        FROM questions q
+        LEFT JOIN user_question_progress p ON p.question_id = q.id AND p.user_id = $1
+        WHERE q.status = 'published' AND q.concept_ids ? $2
+        ORDER BY (CASE WHEN p.answered_at IS NULL THEN 0 ELSE 1 END), RANDOM()
+        LIMIT $3
+      `, [userId, cid, requestedCount]);
+      rows = r.rows;
+      title = title || `تست‌های ${concept.title_fa} (${cid})`;
+    } else if (source === 'single' && questionId) {
       const r = await query(`
         SELECT q.*, ${pCols}
         FROM questions q
@@ -1122,6 +1204,22 @@ app.post('/api/quiz/answer', optionalAuth, async (req, res) => {
           blank: 0,
           studySeconds: Math.min(300, timeSpentSec)
         });
+
+        // بروزرسانی پیشرفت کاربر روی concept_idهای متصل به سوال
+        const qConceptIds = Array.isArray(q.concept_ids) ? q.concept_ids : [];
+        const syllabusIdx = getServerSyllabusIndex();
+        for (const cid of qConceptIds) {
+          if (!syllabusIdx.conceptMap.has(cid)) continue;
+          await client.query(`
+            INSERT INTO user_concept_progress (user_id, concept_id, attempts, correct_count, mastery_pct, last_practiced_at)
+            VALUES ($1, $2, 1, $3, $4, NOW())
+            ON CONFLICT (user_id, concept_id) DO UPDATE SET
+              attempts = user_concept_progress.attempts + 1,
+              correct_count = user_concept_progress.correct_count + $3,
+              mastery_pct = LEAST(100, ROUND(((user_concept_progress.correct_count + $3)::numeric / (user_concept_progress.attempts + 1)) * 100)::smallint),
+              last_practiced_at = NOW()
+          `, [req.user.id, cid, isCorrect ? 1 : 0, isCorrect ? 100 : 0]);
+        }
 
         if (delta > 0) {
           await client.query('UPDATE users SET xp = xp + $1 WHERE id = $2', [delta, req.user.id]);
@@ -1532,6 +1630,9 @@ function formatStudyCapsuleRow(row) {
     clinicalTraps: Array.isArray(row.clinical_traps) ? row.clinical_traps : [],
     linkedQuestionIds: linked,
     embeddedQuestionId: linked[0] || null,
+    conceptIds: Array.isArray(row.concept_ids) ? row.concept_ids : [],
+    mappingConfidence: Number(row.mapping_confidence || 0),
+    reviewStatus: row.review_status || 'unmapped',
     rawCapsuleJson: row.raw_capsule_json || null,
     fromDb: true,
     createdAt: row.created_at,
@@ -2099,19 +2200,21 @@ app.post('/api/admin/ai/save-generated', requireAdmin, async (req, res) => {
         const q = analysis.validQuestions[i].question;
         const stemHash = computeStemHash(q.subjectId, q.stem);
         const newId = 'q-ai-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
+        const tax = resolveRecordTaxonomy(q);
         const sp = `sp_ai_save_${i}`;
         await client.query(`SAVEPOINT ${sp}`);
         try {
           const ins = await client.query(
             `INSERT INTO questions
-              (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published')
+              (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status, concept_ids, mapping_confidence, review_status)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published',$16::jsonb,$17,$18)
              ON CONFLICT (stem_hash) DO NOTHING
              RETURNING id`,
             [
               newId, q.subjectId, q.subtopic, q.year, q.difficulty, Boolean(q.isVip), Boolean(q.cycle54Tag),
               q.reference, q.stem, stemHash, JSON.stringify(q.options), q.correctIndex,
-              q.explanation, q.trapNote, sanitizeImageUrl(q.imageUrl)
+              q.explanation, q.trapNote, sanitizeImageUrl(q.imageUrl),
+              JSON.stringify(tax.concept_ids), tax.mapping_confidence, tax.review_status
             ]
           );
           await client.query(`RELEASE SAVEPOINT ${sp}`);
@@ -2301,15 +2404,25 @@ app.post('/api/admin/capsules', requireAdmin, async (req, res) => {
     }
 
     const newId = 'cap-ai-' + crypto.randomBytes(5).toString('hex');
+    const capsuleTax = resolveRecordTaxonomy({
+      subjectId: capsule.subjectId,
+      subtopic: capsule.microTopic,
+      title: capsule.title,
+      summary: capsule.summary,
+      reference: capsule.reference,
+      conceptIds: Array.isArray(payload.concept_ids || payload.conceptIds)
+        ? (payload.concept_ids || payload.conceptIds)
+        : (CONCEPT_ID_REGEX.test(String(capsule.conceptId || '').toUpperCase()) ? [String(capsule.conceptId).toUpperCase()] : undefined)
+    });
     const { rows } = await query(`
       INSERT INTO study_capsules (
         id, concept_id, subject_id, micro_topic, title, reference, cycle54_chapter,
         duration_min, summary, initial_test, gold_standard, first_line_therapy,
         contraindications, iran_guideline_notes, key_table, takeaways, clinical_traps,
-        linked_question_ids, raw_capsule_json, updated_at
+        linked_question_ids, raw_capsule_json, concept_ids, mapping_confidence, review_status, updated_at
       )
       VALUES (
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15::jsonb,$16::jsonb,$17::jsonb,$18::jsonb,$19::jsonb,NOW()
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15::jsonb,$16::jsonb,$17::jsonb,$18::jsonb,$19::jsonb,$20::jsonb,$21,$22,NOW()
       )
       ON CONFLICT (concept_id) DO UPDATE SET
         subject_id = EXCLUDED.subject_id,
@@ -2329,6 +2442,9 @@ app.post('/api/admin/capsules', requireAdmin, async (req, res) => {
         clinical_traps = EXCLUDED.clinical_traps,
         linked_question_ids = EXCLUDED.linked_question_ids,
         raw_capsule_json = EXCLUDED.raw_capsule_json,
+        concept_ids = EXCLUDED.concept_ids,
+        mapping_confidence = EXCLUDED.mapping_confidence,
+        review_status = EXCLUDED.review_status,
         updated_at = NOW()
       RETURNING *
     `, [
@@ -2350,7 +2466,10 @@ app.post('/api/admin/capsules', requireAdmin, async (req, res) => {
       JSON.stringify(capsule.takeaways || []),
       JSON.stringify(capsule.clinicalTraps || []),
       JSON.stringify(capsule.linkedQuestionIds || []),
-      JSON.stringify(rawJson)
+      JSON.stringify(rawJson),
+      JSON.stringify(capsuleTax.concept_ids),
+      capsuleTax.mapping_confidence,
+      capsuleTax.review_status
     ]);
 
     const saved = formatStudyCapsuleRow(rows[0]);
@@ -2673,7 +2792,14 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
           COUNT(*) FILTER (WHERE role != 'admin' AND vip_until > NOW())::int AS active_vips
         FROM users
       `),
-      query(`SELECT COUNT(*)::int AS total_questions FROM questions`),
+      query(`
+        SELECT
+          COUNT(*)::int AS total_questions,
+          COUNT(*) FILTER (WHERE review_status = 'verified')::int AS verified_questions,
+          COUNT(*) FILTER (WHERE review_status = 'pending_review')::int AS pending_review_questions,
+          COUNT(*) FILTER (WHERE review_status = 'unmapped')::int AS unmapped_questions
+        FROM questions
+      `),
       query(`SELECT COUNT(*)::int AS total_lessons FROM lessons`),
       query(`
         SELECT
@@ -2695,6 +2821,9 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
         activeVips: uStats.rows[0]?.active_vips || 0,
         adminsCount: uStats.rows[0]?.admins_count || 0,
         totalQuestions: qStats.rows[0]?.total_questions || 0,
+        verifiedQuestions: qStats.rows[0]?.verified_questions || 0,
+        pendingReviewQuestions: qStats.rows[0]?.pending_review_questions || 0,
+        unmappedQuestions: qStats.rows[0]?.unmapped_questions || 0,
         totalLessons: lStats.rows[0]?.total_lessons || 0,
         totalRevenue: Number(pStats.rows[0]?.total_revenue || 0),
         paidCount: pStats.rows[0]?.paid_count || 0
@@ -2747,7 +2876,7 @@ app.get('/api/admin/questions', requireAdmin, async (req, res) => {
     const total = countRes.rows[0]?.total || 0;
 
     const rowsRes = await query(`
-      SELECT id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, image_url, status, created_at
+      SELECT id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, image_url, status, concept_ids, mapping_confidence, review_status, created_at
       FROM questions
       WHERE ${whereSql}
       ORDER BY created_at DESC, id ASC
@@ -2766,7 +2895,10 @@ app.get('/api/admin/questions', requireAdmin, async (req, res) => {
         reference: q.reference,
         stem: q.stem,
         imageUrl: q.image_url,
-        status: q.status
+        status: q.status,
+        conceptIds: Array.isArray(q.concept_ids) ? q.concept_ids : [],
+        mappingConfidence: Number(q.mapping_confidence || 0),
+        reviewStatus: q.review_status || 'unmapped'
       })),
       pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) }
     });
@@ -2796,7 +2928,10 @@ app.get('/api/admin/questions/:id', requireAdmin, async (req, res) => {
         explanation: q.explanation,
         trapNote: q.trap_note,
         imageUrl: q.image_url || '',
-        status: q.status
+        status: q.status,
+        conceptIds: Array.isArray(q.concept_ids) ? q.concept_ids : [],
+        mappingConfidence: Number(q.mapping_confidence || 0),
+        reviewStatus: q.review_status || 'unmapped'
       }
     });
   } catch {
@@ -2822,20 +2957,33 @@ app.post('/api/admin/questions', requireAdmin, async (req, res) => {
     const stemHash = computeStemHash(subjectId, stem);
     const id = 'q-' + crypto.randomBytes(5).toString('hex');
     const difficulty = ['easy', 'medium', 'hard'].includes(q.difficulty) ? q.difficulty : 'medium';
+    const tax = resolveRecordTaxonomy({
+      subjectId,
+      subtopic: String(q.subtopic || 'عمومی').trim(),
+      stem,
+      options,
+      explanation: String(q.explanation || '').trim(),
+      reference: String(q.reference || '').trim(),
+      conceptIds: q.conceptIds ?? q.concept_ids,
+      mappingConfidence: q.mappingConfidence ?? q.mapping_confidence,
+      reviewStatus: q.reviewStatus ?? q.review_status
+    }, { strictExplicit: q.conceptIds !== undefined || q.concept_ids !== undefined });
 
     const { rows } = await query(`
-      INSERT INTO questions (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published')
+      INSERT INTO questions (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status, concept_ids, mapping_confidence, review_status)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published',$16::jsonb,$17,$18)
       RETURNING *
     `, [
       id, subjectId, String(q.subtopic || 'عمومی').trim(), String(q.year || 'تالیفی دوره ۵۴').trim(),
       difficulty, Boolean(q.isVip), Boolean(q.cycle54Tag), String(q.reference || 'رفرنس دوره ۵۴').trim(),
       stem, stemHash, JSON.stringify(options), correctIndex,
-      String(q.explanation || '').trim(), String(q.trapNote || '').trim(), sanitizeImageUrl(q.imageUrl)
+      String(q.explanation || '').trim(), String(q.trapNote || '').trim(), sanitizeImageUrl(q.imageUrl),
+      JSON.stringify(tax.concept_ids), tax.mapping_confidence, tax.review_status
     ]);
 
     res.status(201).json({ question: rows[0], message: 'سوال جدید با موفقیت به بانک آزمون اضافه شد.' });
   } catch (err) {
+    if (err.status === 400) return res.status(400).json({ error: err.message });
     if (err.code === '23505') return res.status(409).json({ error: 'این سوال قبلاً با همین متن در بانک ثبت شده است (تکراری).' });
     if (err.code === '23503') return res.status(400).json({ error: 'شناسه درس انتخاب‌شده نامعتبر است.' });
     res.status(500).json({ error: 'خطا در ذخیره سوال.' });
@@ -2863,12 +3011,32 @@ app.put('/api/admin/questions/:id', requireAdmin, async (req, res) => {
     const stemHash = computeStemHash(subjectId, stem);
     const difficulty = ['easy', 'medium', 'hard'].includes(q.difficulty) ? q.difficulty : old.difficulty;
 
+    let tax = {
+      concept_ids: Array.isArray(old.concept_ids) ? old.concept_ids : [],
+      mapping_confidence: Number(old.mapping_confidence || 0),
+      review_status: old.review_status || 'unmapped'
+    };
+    if (q.conceptIds !== undefined || q.concept_ids !== undefined) {
+      tax = resolveRecordTaxonomy({
+        subjectId,
+        subtopic: String(q.subtopic ?? old.subtopic).trim(),
+        stem,
+        options,
+        explanation: String(q.explanation ?? old.explanation).trim(),
+        reference: String(q.reference ?? old.reference).trim(),
+        conceptIds: q.conceptIds ?? q.concept_ids,
+        mappingConfidence: q.mappingConfidence ?? q.mapping_confidence ?? 1,
+        reviewStatus: q.reviewStatus ?? q.review_status
+      }, { strictExplicit: true });
+    }
+
     const { rows } = await query(`
       UPDATE questions SET
         subject_id = $1, subtopic = $2, year = $3, difficulty = $4, is_vip = $5,
         cycle54_tag = $6, reference = $7, stem = $8, stem_hash = $9, options = $10::jsonb,
-        correct_index = $11, explanation = $12, trap_note = $13, image_url = $14, updated_at = NOW()
-      WHERE id = $15
+        correct_index = $11, explanation = $12, trap_note = $13, image_url = $14,
+        concept_ids = $15::jsonb, mapping_confidence = $16, review_status = $17, updated_at = NOW()
+      WHERE id = $18
       RETURNING *
     `, [
       subjectId, String(q.subtopic ?? old.subtopic).trim(), String(q.year ?? old.year).trim(),
@@ -2878,11 +3046,13 @@ app.put('/api/admin/questions/:id', requireAdmin, async (req, res) => {
       correctIndex, String(q.explanation ?? old.explanation).trim(),
       String(q.trapNote ?? old.trap_note).trim(),
       q.imageUrl !== undefined ? sanitizeImageUrl(q.imageUrl) : old.image_url,
+      JSON.stringify(tax.concept_ids), tax.mapping_confidence, tax.review_status,
       req.params.id
     ]);
 
     res.json({ question: rows[0], message: 'سوال با موفقیت ویرایش شد.' });
   } catch (err) {
+    if (err.status === 400) return res.status(400).json({ error: err.message });
     if (err.code === '23505') return res.status(409).json({ error: 'متن ویرایش‌شده با یک سوال دیگر در همین درس تکراری است.' });
     res.status(500).json({ error: 'خطا در ویرایش سوال.' });
   }
@@ -2995,6 +3165,9 @@ app.post('/api/admin/questions/bulk', requireAdmin, async (req, res) => {
     });
 
     let added = 0;
+    let verifiedCount = 0;
+    let pendingReviewCount = 0;
+    let unmappedCount = 0;
     let skippedDuplicates = analysis.summary.duplicatesInFile;
     let invalidCount = analysis.summary.invalid;
     const autoFixedCount = analysis.summary.autoFixed;
@@ -3026,22 +3199,38 @@ app.post('/api/admin/questions/bulk', requireAdmin, async (req, res) => {
             await client.query(`SAVEPOINT ${spName}`);
             const stemHash = computeStemHash(q.subjectId, q.stem);
             const id = 'q-' + crypto.randomBytes(6).toString('hex');
+            const tax = resolveRecordTaxonomy({
+              subjectId: q.subjectId,
+              subtopic: q.subtopic,
+              stem: q.stem,
+              options: q.options,
+              explanation: q.explanation,
+              reference: q.reference,
+              conceptIds: q.conceptIds
+            });
 
             const ins = await client.query(`
-              INSERT INTO questions (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status)
-              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published')
+              INSERT INTO questions (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status, concept_ids, mapping_confidence, review_status)
+              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published',$16::jsonb,$17,$18)
               ON CONFLICT (stem_hash) DO NOTHING
               RETURNING id
             `, [
               id, q.subjectId, q.subtopic || 'عمومی', q.year || 'تالیفی دوره ۵۴',
               q.difficulty, Boolean(q.isVip), Boolean(q.cycle54Tag), q.reference || 'رفرنس دوره ۵۴',
               q.stem, stemHash, JSON.stringify(q.options), q.correctIndex,
-              q.explanation || '', q.trapNote || '', sanitizeImageUrl(q.imageUrl)
+              q.explanation || '', q.trapNote || '', sanitizeImageUrl(q.imageUrl),
+              JSON.stringify(tax.concept_ids), tax.mapping_confidence, tax.review_status
             ]);
             await client.query(`RELEASE SAVEPOINT ${spName}`);
 
-            if (ins.rows.length > 0) added++;
-            else skippedDuplicates++;
+            if (ins.rows.length > 0) {
+              added++;
+              if (tax.review_status === 'verified') verifiedCount++;
+              else if (tax.review_status === 'pending_review') pendingReviewCount++;
+              else unmappedCount++;
+            } else {
+              skippedDuplicates++;
+            }
           } catch (rowErr) {
             try { await client.query(`ROLLBACK TO SAVEPOINT ${spName}`); } catch {}
             invalidCount++;
@@ -3053,12 +3242,15 @@ app.post('/api/admin/questions/bulk', requireAdmin, async (req, res) => {
 
     res.json({
       added,
+      verifiedCount,
+      pendingReviewCount,
+      unmappedCount,
       skippedDuplicates,
       invalidCount,
       autoFixedCount,
       errors,
       rowErrors,
-      message: `${added} سوال اضافه شد (${skippedDuplicates} تکراری رد شد، ${invalidCount} نامعتبر).`
+      message: `${added} سوال اضافه شد (${verifiedCount} تایید خودکار، ${pendingReviewCount + unmappedCount} در صف بازبینی ادمین، ${skippedDuplicates} تکراری).`
     });
   } catch (err) {
     console.error('Bulk import error:', err);
@@ -3075,11 +3267,88 @@ app.get('/api/admin/lessons', requireAdmin, async (req, res) => {
         id: l.id, subjectId: l.subject_id, subtopic: l.subtopic, title: l.title,
         readMinutes: l.read_minutes, cycle54Update: Boolean(l.cycle54_update), isVip: Boolean(l.is_vip),
         reference: l.reference, summary: l.summary, firstStep: l.first_step, bestTreatment: l.best_treatment,
-        pearls: l.pearls || [], trap: l.trap, ddxTable: l.ddx_table
+        pearls: l.pearls || [], trap: l.trap, ddxTable: l.ddx_table,
+        linkedQuestionIds: Array.isArray(l.linked_question_ids) ? l.linked_question_ids : [],
+        conceptIds: Array.isArray(l.concept_ids) ? l.concept_ids : [],
+        mappingConfidence: Number(l.mapping_confidence || 0),
+        reviewStatus: l.review_status || 'unmapped'
       }))
     });
   } catch {
     res.status(500).json({ error: 'خطا در دریافت درسنامه‌ها.' });
+  }
+});
+
+// تولید هوشمند درسنامه بالینی بر اساس موضوع/زیرموضوع و concept_idهای انتخاب‌شده ادمین
+app.post('/api/admin/ai/generate-lesson', requireAdmin, aiLimiter, async (req, res) => {
+  try {
+    const idx = getServerSyllabusIndex();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawIds = Array.isArray(body.conceptIds)
+      ? body.conceptIds
+      : (Array.isArray(body.concept_ids) ? body.concept_ids : (body.conceptId ? [body.conceptId] : []));
+    const { validIds, rejectedIds } = validateConceptIds(rawIds, idx);
+    if (validIds.length === 0) {
+      return res.status(400).json({
+        error: rejectedIds.length
+          ? `شناسه(های) نامعتبر خارج از سرفصل قفل‌شده دوره ۵۴: ${rejectedIds.join(', ')}`
+          : 'حداقل یک concept_id معتبر از درختواره سرفصل دوره ۵۴ انتخاب کنید.'
+      });
+    }
+
+    const selectedConcepts = validIds.slice(0, 5).map((id) => idx.conceptMap.get(id)).filter(Boolean);
+    const primaryConcept = selectedConcepts[0];
+    const { SUBJECT_CODE_TO_DB_ID } = require('./public/syllabus-engine');
+    const dbSubjectId = SUBJECT_CODE_TO_DB_ID[primaryConcept.subject_code] || 'internal';
+
+    // واکشی سوالات واقعی مرتبط با این concept_idها (اولویت اول) + سوالات هم‌درس
+    const qRes = await query(`
+      SELECT id, subject_id, year, subtopic, stem, explanation, concept_ids
+      FROM questions
+      WHERE status = 'published'
+        AND (
+          concept_ids ?| $1::text[]
+          OR subject_id = $2
+        )
+      ORDER BY
+        CASE WHEN concept_ids ?| $1::text[] THEN 0 ELSE 1 END,
+        created_at DESC
+      LIMIT 12
+    `, [validIds.slice(0, 5), dbSubjectId]);
+
+    const aiConfig = await loadAiConfig();
+    const generated = await generateStructuredLessonForConcept({
+      config: aiConfig,
+      syllabusIndex: idx,
+      conceptIds: validIds.slice(0, 5),
+      customNotes: String(body.customNotes || '').trim(),
+      iranGuidelineText: String(body.iranGuidelineText || '').trim(),
+      includeDdxTable: body.includeDdxTable !== false,
+      cycle54Update: Boolean(body.cycle54Update),
+      isVip: Boolean(body.isVip),
+      candidateQuestions: qRes.rows
+    });
+
+    const linkedSet = new Set(generated.lesson.linkedQuestionIds || []);
+    const linkedQuestionsPreview = qRes.rows
+      .filter((q) => linkedSet.has(q.id))
+      .map((q) => ({
+        id: q.id,
+        year: q.year,
+        subtopic: q.subtopic,
+        stemPreview: String(q.stem || '').slice(0, 120) + (String(q.stem || '').length > 120 ? '...' : '')
+      }));
+
+    res.json({
+      lesson: generated.lesson,
+      selectedConcepts: generated.selectedConcepts,
+      linkedQuestionsPreview,
+      engineInfo: generated.engineInfo,
+      message: `درسنامه بالینی برای ${generated.selectedConcepts.map((c) => c.concept_id).join('، ')} با موفقیت تولید شد.`
+    });
+  } catch (err) {
+    console.error('Admin AI generate-lesson error:', err);
+    res.status(err.status || 500).json({ error: err.message || 'خطا در تولید هوشمند درسنامه.' });
   }
 });
 
@@ -3092,20 +3361,40 @@ app.post('/api/admin/lessons', requireAdmin, async (req, res) => {
     const id = 'les-' + crypto.randomBytes(5).toString('hex');
     const pearls = Array.isArray(l.pearls) ? l.pearls.filter(Boolean) : [];
     const ddxTable = l.ddxTable && Array.isArray(l.ddxTable.headers) && l.ddxTable.headers.length > 0 ? l.ddxTable : null;
+    let linkedQuestionIds = [];
+    const rawLinked = Array.isArray(l.linkedQuestionIds)
+      ? l.linkedQuestionIds.map(String).filter(Boolean).slice(0, 20)
+      : [];
+    if (rawLinked.length > 0) {
+      const existingQ = await query('SELECT id FROM questions WHERE id = ANY($1::text[])', [rawLinked]);
+      linkedQuestionIds = existingQ.rows.map((r) => r.id);
+    }
+
+    const tax = resolveRecordTaxonomy({
+      subjectId: String(l.subjectId).trim(),
+      subtopic: String(l.subtopic || 'مبحث کلیدی').trim(),
+      title: String(l.title).trim(),
+      summary: `${l.summary || ''} ${l.firstStep || ''} ${l.bestTreatment || ''}`,
+      reference: String(l.reference || '').trim(),
+      conceptIds: l.conceptIds ?? l.concept_ids
+    }, { strictExplicit: l.conceptIds !== undefined || l.concept_ids !== undefined });
 
     const { rows } = await query(`
-      INSERT INTO lessons (id, subject_id, subtopic, title, read_minutes, cycle54_update, is_vip, reference, summary, first_step, best_treatment, pearls, trap, ddx_table)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb)
+      INSERT INTO lessons (id, subject_id, subtopic, title, read_minutes, cycle54_update, is_vip, reference, summary, first_step, best_treatment, pearls, trap, ddx_table, linked_question_ids, concept_ids, mapping_confidence, review_status)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb,$15::jsonb,$16::jsonb,$17,$18)
       RETURNING *
     `, [
       id, String(l.subjectId).trim(), String(l.subtopic || 'مبحث کلیدی').trim(), String(l.title).trim(),
       Number(l.readMinutes) || 5, Boolean(l.cycle54Update), Boolean(l.isVip),
       String(l.reference || 'رفرنس دوره ۵۴').trim(), String(l.summary || '').trim(),
       String(l.firstStep || '').trim(), String(l.bestTreatment || '').trim(),
-      JSON.stringify(pearls), String(l.trap || '').trim(), ddxTable ? JSON.stringify(ddxTable) : null
+      JSON.stringify(pearls), String(l.trap || '').trim(), ddxTable ? JSON.stringify(ddxTable) : null,
+      JSON.stringify(linkedQuestionIds),
+      JSON.stringify(tax.concept_ids), tax.mapping_confidence, tax.review_status
     ]);
     res.status(201).json({ lesson: rows[0], message: 'درسنامه بالینی با موفقیت منتشر شد.' });
-  } catch {
+  } catch (err) {
+    if (err.status === 400) return res.status(400).json({ error: err.message });
     res.status(500).json({ error: 'خطا در ثبت درسنامه.' });
   }
 });
@@ -3117,12 +3406,43 @@ app.put('/api/admin/lessons/:id', requireAdmin, async (req, res) => {
     if (!old) return res.status(404).json({ error: 'درسنامه یافت نشد.' });
     const l = req.body;
     const pearls = Array.isArray(l.pearls) ? l.pearls.filter(Boolean) : old.pearls;
+    const ddxTable = l.ddxTable !== undefined
+      ? (l.ddxTable && Array.isArray(l.ddxTable.headers) && l.ddxTable.headers.length > 0 ? l.ddxTable : null)
+      : old.ddx_table;
+
+    let linkedQuestionIds = Array.isArray(old.linked_question_ids) ? old.linked_question_ids : [];
+    if (Array.isArray(l.linkedQuestionIds)) {
+      const rawLinked = l.linkedQuestionIds.map(String).filter(Boolean).slice(0, 20);
+      if (rawLinked.length > 0) {
+        const existingQ = await query('SELECT id FROM questions WHERE id = ANY($1::text[])', [rawLinked]);
+        linkedQuestionIds = existingQ.rows.map((r) => r.id);
+      } else {
+        linkedQuestionIds = [];
+      }
+    }
+
+    let tax = {
+      concept_ids: Array.isArray(old.concept_ids) ? old.concept_ids : [],
+      mapping_confidence: Number(old.mapping_confidence || 0),
+      review_status: old.review_status || 'unmapped'
+    };
+    if (l.conceptIds !== undefined || l.concept_ids !== undefined) {
+      tax = resolveRecordTaxonomy({
+        subjectId: String(l.subjectId || old.subject_id).trim(),
+        subtopic: String(l.subtopic ?? old.subtopic).trim(),
+        title: String(l.title ?? old.title).trim(),
+        summary: String(l.summary ?? old.summary).trim(),
+        conceptIds: l.conceptIds ?? l.concept_ids
+      }, { strictExplicit: true });
+    }
 
     const { rows } = await query(`
       UPDATE lessons SET
         subject_id=$1, subtopic=$2, title=$3, read_minutes=$4, cycle54_update=$5, is_vip=$6,
-        reference=$7, summary=$8, first_step=$9, best_treatment=$10, pearls=$11::jsonb, trap=$12, updated_at=NOW()
-      WHERE id=$13 RETURNING *
+        reference=$7, summary=$8, first_step=$9, best_treatment=$10, pearls=$11::jsonb, trap=$12,
+        ddx_table=$13::jsonb, linked_question_ids=$14::jsonb,
+        concept_ids=$15::jsonb, mapping_confidence=$16, review_status=$17, updated_at=NOW()
+      WHERE id=$18 RETURNING *
     `, [
       String(l.subjectId || old.subject_id).trim(), String(l.subtopic ?? old.subtopic).trim(),
       String(l.title ?? old.title).trim(), Number(l.readMinutes) || old.read_minutes,
@@ -3130,10 +3450,13 @@ app.put('/api/admin/lessons/:id', requireAdmin, async (req, res) => {
       typeof l.isVip === 'boolean' ? l.isVip : old.is_vip,
       String(l.reference ?? old.reference).trim(), String(l.summary ?? old.summary).trim(),
       String(l.firstStep ?? old.first_step).trim(), String(l.bestTreatment ?? old.best_treatment).trim(),
-      JSON.stringify(pearls), String(l.trap ?? old.trap).trim(), req.params.id
+      JSON.stringify(pearls), String(l.trap ?? old.trap).trim(),
+      ddxTable ? JSON.stringify(ddxTable) : null, JSON.stringify(linkedQuestionIds),
+      JSON.stringify(tax.concept_ids), tax.mapping_confidence, tax.review_status, req.params.id
     ]);
     res.json({ lesson: rows[0], message: 'درسنامه ویرایش شد.' });
-  } catch {
+  } catch (err) {
+    if (err.status === 400) return res.status(400).json({ error: err.message });
     res.status(500).json({ error: 'خطا در ویرایش درسنامه.' });
   }
 });
@@ -3338,6 +3661,609 @@ app.post('/api/admin/ai-config/test', aiLimiter, requireAdmin, async (req, res) 
     });
   } catch (err) {
     res.status(err.status || 502).json({ ok: false, error: err.message || 'تست اتصال ناموفق بود.' });
+  }
+});
+
+// ================= Cycle 54 Taxonomy, High-Yield Engine & Admin Review Queue =================
+
+app.get('/api/syllabus/stats', optionalAuth, async (req, res) => {
+  try {
+    const idx = getServerSyllabusIndex();
+    const [qRes, lRes, cRes, progRes] = await Promise.all([
+      query(`SELECT id, year, concept_ids, review_status FROM questions WHERE status = 'published'`),
+      query(`SELECT id, concept_ids FROM lessons`),
+      query(`SELECT id, concept_ids FROM study_capsules`),
+      req.user
+        ? query(`SELECT concept_id, attempts, correct_count, mastery_pct, last_practiced_at FROM user_concept_progress WHERE user_id = $1`, [req.user.id])
+        : Promise.resolve({ rows: [] })
+    ]);
+
+    const questionsByConcept = new Map();
+    const lessonCounts = new Map();
+    const capsuleCounts = new Map();
+    const userProgressMap = new Map();
+
+    let verifiedQuestions = 0;
+    let pendingReviewQuestions = 0;
+    let unmappedQuestions = 0;
+
+    for (const q of qRes.rows) {
+      if (q.review_status === 'verified') verifiedQuestions += 1;
+      else if (q.review_status === 'pending_review') pendingReviewQuestions += 1;
+      else unmappedQuestions += 1;
+
+      const ids = Array.isArray(q.concept_ids) ? q.concept_ids : [];
+      for (const cid of ids) {
+        if (!idx.conceptMap.has(cid)) continue;
+        if (!questionsByConcept.has(cid)) questionsByConcept.set(cid, []);
+        questionsByConcept.get(cid).push({ id: q.id, year: q.year });
+      }
+    }
+
+    for (const l of lRes.rows) {
+      const ids = Array.isArray(l.concept_ids) ? l.concept_ids : [];
+      for (const cid of ids) {
+        if (!idx.conceptMap.has(cid)) continue;
+        lessonCounts.set(cid, (lessonCounts.get(cid) || 0) + 1);
+      }
+    }
+
+    for (const c of cRes.rows) {
+      const ids = Array.isArray(c.concept_ids) ? c.concept_ids : [];
+      for (const cid of ids) {
+        if (!idx.conceptMap.has(cid)) continue;
+        capsuleCounts.set(cid, (capsuleCounts.get(cid) || 0) + 1);
+      }
+    }
+
+    for (const p of progRes.rows) {
+      userProgressMap.set(p.concept_id, {
+        attempts: Number(p.attempts || 0),
+        correctCount: Number(p.correct_count || 0),
+        masteryPct: Number(p.mastery_pct || 0),
+        lastPracticedAt: p.last_practiced_at || null
+      });
+    }
+
+    const byConcept = {};
+    let conceptsWithQuestions = 0;
+    let masteredConcepts = 0;
+
+    for (const concept of idx.concepts) {
+      const linked = questionsByConcept.get(concept.concept_id) || [];
+      if (linked.length > 0) conceptsWithQuestions += 1;
+      const priority = computeConceptPriority(concept, linked);
+      const uProg = userProgressMap.get(concept.concept_id) || { attempts: 0, correctCount: 0, masteryPct: 0, lastPracticedAt: null };
+      if (uProg.attempts > 0 && uProg.masteryPct >= 75) masteredConcepts += 1;
+
+      byConcept[concept.concept_id] = {
+        questionCount: linked.length,
+        lessonCount: lessonCounts.get(concept.concept_id) || 0,
+        capsuleCount: capsuleCounts.get(concept.concept_id) || 0,
+        priorityScore: priority.score,
+        rawFormulaScore: priority.rawFormulaScore,
+        usedFallback: priority.usedFallback,
+        priorityTier: priority.priorityTier,
+        yearCounts: priority.counts,
+        masteryPct: uProg.masteryPct,
+        attempts: uProg.attempts,
+        correctCount: uProg.correctCount
+      };
+    }
+
+    res.json({
+      schemaVersion: idx.schema_version,
+      examCycle: idx.exam_cycle,
+      totals: {
+        ...idx.totals,
+        conceptsWithQuestions,
+        masteredConcepts,
+        totalPublishedQuestions: qRes.rows.length,
+        verifiedQuestions,
+        pendingReviewQuestions,
+        unmappedQuestions
+      },
+      byConcept
+    });
+  } catch (err) {
+    console.error('Syllabus stats error:', err);
+    res.status(500).json({ error: 'خطا در محاسبه آمار درختواره سرفصل دوره ۵۴.' });
+  }
+});
+
+app.get('/api/syllabus/concept/:conceptId', optionalAuth, async (req, res) => {
+  try {
+    const idx = getServerSyllabusIndex();
+    const cid = String(req.params.conceptId || '').trim().toUpperCase();
+    if (!CONCEPT_ID_REGEX.test(cid) || !idx.conceptMap.has(cid)) {
+      return res.status(404).json({ error: 'شناسه میکرومبحث در سرفصل قفل‌شده دوره ۵۴ یافت نشد.' });
+    }
+    const concept = idx.conceptMap.get(cid);
+
+    const [qRes, lRes, cRes, pRes] = await Promise.all([
+      query(`
+        SELECT id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, stem, mapping_confidence, review_status
+        FROM questions
+        WHERE status = 'published' AND concept_ids ? $1
+        ORDER BY created_at DESC
+        LIMIT 50
+      `, [cid]),
+      query(`
+        SELECT id, subject_id, subtopic, title, read_minutes, cycle54_update, is_vip, reference
+        FROM lessons
+        WHERE concept_ids ? $1
+        ORDER BY created_at DESC
+        LIMIT 20
+      `, [cid]),
+      query(`
+        SELECT id, concept_id, subject_id, micro_topic, title, duration_min, reference
+        FROM study_capsules
+        WHERE concept_ids ? $1 OR UPPER(concept_id) = $1
+        ORDER BY updated_at DESC
+        LIMIT 12
+      `, [cid]),
+      req.user
+        ? query(`SELECT attempts, correct_count, mastery_pct, last_practiced_at FROM user_concept_progress WHERE user_id = $1 AND concept_id = $2`, [req.user.id, cid])
+        : Promise.resolve({ rows: [] })
+    ]);
+
+    const priority = computeConceptPriority(concept, qRes.rows);
+    const crossLinks = concept.cross_links
+      .map((targetId) => idx.conceptMap.get(targetId))
+      .filter(Boolean)
+      .map((target) => ({
+        concept_id: target.concept_id,
+        title_fa: target.title_fa,
+        title_en: target.title_en,
+        subject_code: target.subject_code,
+        subject_fa: target.subject_fa,
+        chapter_fa: target.chapter_fa,
+        exam_weight_hint: target.exam_weight_hint
+      }));
+
+    res.json({
+      concept: {
+        concept_id: concept.concept_id,
+        title_fa: concept.title_fa,
+        title_en: concept.title_en,
+        aliases: concept.aliases,
+        exam_weight_hint: concept.exam_weight_hint,
+        subject_code: concept.subject_code,
+        subject_fa: concept.subject_fa,
+        subject_en: concept.subject_en,
+        official_source: concept.official_source,
+        dbSubjectId: concept.dbSubjectId,
+        chapter_code: concept.chapter_code,
+        chapter_fa: concept.chapter_fa,
+        chapter_en: concept.chapter_en
+      },
+      priority,
+      crossLinks,
+      userProgress: pRes.rows[0] ? {
+        attempts: Number(pRes.rows[0].attempts || 0),
+        correctCount: Number(pRes.rows[0].correct_count || 0),
+        masteryPct: Number(pRes.rows[0].mastery_pct || 0),
+        lastPracticedAt: pRes.rows[0].last_practiced_at
+      } : { attempts: 0, correctCount: 0, masteryPct: 0, lastPracticedAt: null },
+      questions: qRes.rows.map((q) => ({
+        id: q.id,
+        subjectId: q.subject_id,
+        subtopic: q.subtopic,
+        year: q.year,
+        difficulty: q.difficulty,
+        isVip: Boolean(q.is_vip),
+        cycle54Tag: Boolean(q.cycle54_tag),
+        stemPreview: String(q.stem || '').slice(0, 160) + (String(q.stem || '').length > 160 ? '...' : ''),
+        mappingConfidence: Number(q.mapping_confidence || 0),
+        reviewStatus: q.review_status
+      })),
+      lessons: lRes.rows.map((l) => ({
+        id: l.id,
+        subjectId: l.subject_id,
+        subtopic: l.subtopic,
+        title: l.title,
+        readMinutes: l.read_minutes,
+        cycle54Update: Boolean(l.cycle54_update),
+        isVip: Boolean(l.is_vip),
+        reference: l.reference
+      })),
+      capsules: cRes.rows.map((c) => ({
+        id: c.id,
+        conceptId: c.concept_id,
+        subjectId: c.subject_id,
+        microTopic: c.micro_topic,
+        title: c.title,
+        durationMin: c.duration_min,
+        reference: c.reference
+      }))
+    });
+  } catch (err) {
+    console.error('Concept detail error:', err);
+    res.status(500).json({ error: 'خطا در دریافت جزئیات میکرومبحث.' });
+  }
+});
+
+// صف بازبینی ادمین (سوالات با mapping_confidence < 0.85 یا unmapped)
+app.get('/api/admin/taxonomy/review-queue', requireAdmin, async (req, res) => {
+  try {
+    const idx = getServerSyllabusIndex();
+    const statusFilter = String(req.query.status || 'needs_review').trim();
+    const subjectId = req.query.subjectId && req.query.subjectId !== 'all' ? String(req.query.subjectId).trim() : null;
+    const search = String(req.query.search || '').trim();
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(5, parseInt(req.query.limit, 10) || 20));
+    const offset = (page - 1) * limit;
+
+    const conds = ['1=1'];
+    const params = [];
+    let pIdx = 1;
+
+    if (statusFilter === 'needs_review') {
+      conds.push(`(review_status IN ('pending_review', 'unmapped') OR mapping_confidence < ${REVIEW_CONFIDENCE_THRESHOLD})`);
+    } else if (VALID_REVIEW_STATUSES.includes(statusFilter)) {
+      conds.push(`review_status = $${pIdx++}`);
+      params.push(statusFilter);
+    }
+
+    if (subjectId) {
+      conds.push(`subject_id = $${pIdx++}`);
+      params.push(subjectId);
+    }
+
+    if (search) {
+      conds.push(`(stem ILIKE $${pIdx} OR subtopic ILIKE $${pIdx} OR id ILIKE $${pIdx})`);
+      params.push(`%${search}%`);
+      pIdx++;
+    }
+
+    const whereSql = conds.join(' AND ');
+    const [summaryRes, countRes, rowsRes] = await Promise.all([
+      query(`
+        SELECT
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE review_status = 'verified')::int AS verified,
+          COUNT(*) FILTER (WHERE review_status = 'pending_review')::int AS pending_review,
+          COUNT(*) FILTER (WHERE review_status = 'unmapped')::int AS unmapped
+        FROM questions
+      `),
+      query(`SELECT COUNT(*)::int AS cnt FROM questions WHERE ${whereSql}`, params),
+      query(`
+        SELECT id, subject_id, subtopic, year, stem, options, explanation, reference, concept_ids, mapping_confidence, review_status, created_at
+        FROM questions
+        WHERE ${whereSql}
+        ORDER BY
+          CASE review_status WHEN 'unmapped' THEN 0 WHEN 'pending_review' THEN 1 ELSE 2 END ASC,
+          mapping_confidence ASC,
+          created_at DESC
+        LIMIT $${pIdx} OFFSET $${pIdx + 1}
+      `, [...params, limit, offset])
+    ]);
+
+    const items = rowsRes.rows.map((q) => {
+      const currentIds = Array.isArray(q.concept_ids) ? q.concept_ids.filter((id) => idx.conceptMap.has(id)) : [];
+      const suggestion = autoTagRecordClosedSet(idx, {
+        subjectId: q.subject_id,
+        subtopic: q.subtopic,
+        stem: q.stem,
+        options: Array.isArray(q.options) ? q.options : [],
+        explanation: q.explanation,
+        reference: q.reference
+      });
+      return {
+        id: q.id,
+        subjectId: q.subject_id,
+        routedSubjectCodes: getRoutedSubjectCodes(q.subject_id),
+        subtopic: q.subtopic,
+        year: q.year,
+        stem: q.stem,
+        conceptIds: currentIds,
+        conceptDetails: currentIds.map((id) => ({
+          concept_id: id,
+          title_fa: idx.conceptMap.get(id)?.title_fa || id,
+          subject_code: idx.conceptMap.get(id)?.subject_code || ''
+        })),
+        mappingConfidence: Number(q.mapping_confidence || 0),
+        reviewStatus: q.review_status || 'unmapped',
+        suggestedCandidates: suggestion.candidates.slice(0, 4)
+      };
+    });
+
+    const totalFiltered = countRes.rows[0]?.cnt || 0;
+    res.json({
+      threshold: REVIEW_CONFIDENCE_THRESHOLD,
+      summary: summaryRes.rows[0] || { total: 0, verified: 0, pending_review: 0, unmapped: 0 },
+      items,
+      pagination: { page, limit, total: totalFiltered, totalPages: Math.max(1, Math.ceil(totalFiltered / limit)) }
+    });
+  } catch (err) {
+    console.error('Admin review queue error:', err);
+    res.status(500).json({ error: 'خطا در دریافت صف بازبینی تگ‌های سرفصل.' });
+  }
+});
+
+// تایید یا اصلاح دستی concept_ids یک سوال توسط ادمین (فقط از مجموعه قفل‌شده)
+app.patch('/api/admin/taxonomy/questions/:id', requireAdmin, async (req, res) => {
+  try {
+    const idx = getServerSyllabusIndex();
+    const qId = String(req.params.id || '').trim();
+    const cur = await query('SELECT id, concept_ids, mapping_confidence, review_status FROM questions WHERE id = $1', [qId]);
+    if (cur.rows.length === 0) {
+      return res.status(404).json({ error: 'سوال مورد نظر یافت نشد.' });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawIds = body.conceptIds ?? body.concept_ids;
+    const { validIds, rejectedIds } = validateConceptIds(rawIds || [], idx);
+    if (rejectedIds.length > 0) {
+      return res.status(400).json({
+        error: `شناسه(های) خارج از سرفصل قفل‌شده دوره ۵۴ مجاز نیستند: ${rejectedIds.join(', ')}`
+      });
+    }
+
+    const finalIds = validIds.slice(0, 5);
+    const requestedStatus = VALID_REVIEW_STATUSES.includes(body.reviewStatus || body.review_status)
+      ? (body.reviewStatus || body.review_status)
+      : null;
+
+    let reviewStatus;
+    let confidence;
+    if (finalIds.length === 0) {
+      reviewStatus = 'unmapped';
+      confidence = 0;
+    } else if (requestedStatus === 'verified' || !requestedStatus) {
+      reviewStatus = 'verified';
+      confidence = 1.0;
+    } else {
+      confidence = Number.isFinite(Number(body.mappingConfidence))
+        ? Math.max(0, Math.min(1, Number(body.mappingConfidence)))
+        : Number(cur.rows[0].mapping_confidence || 0.7);
+      reviewStatus = requestedStatus;
+    }
+
+    const { rows } = await query(`
+      UPDATE questions
+      SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3, updated_at = NOW()
+      WHERE id = $4
+      RETURNING id, concept_ids, mapping_confidence, review_status
+    `, [JSON.stringify(finalIds), confidence, reviewStatus, qId]);
+
+    res.json({
+      question: {
+        id: rows[0].id,
+        conceptIds: rows[0].concept_ids,
+        mappingConfidence: Number(rows[0].mapping_confidence || 0),
+        reviewStatus: rows[0].review_status
+      },
+      message: reviewStatus === 'verified'
+        ? `تگ‌گذاری سوال تایید نهایی شد (${finalIds.join('، ')}).`
+        : 'وضعیت برچسب سوال بروزرسانی شد.'
+    });
+  } catch (err) {
+    console.error('Patch question taxonomy error:', err);
+    res.status(500).json({ error: 'خطا در بروزرسانی تگ‌های سوال.' });
+  }
+});
+
+// فهرست کامل صف هدف برای برچسب‌گذاری کامل کل بانک (مرتب‌شده بر اساس درس جهت حداکثر سرعت و دقت AI)
+app.get('/api/admin/taxonomy/auto-tag-queue', requireAdmin, async (req, res) => {
+  try {
+    const scope = String(req.query.scope || 'needs_review').trim();
+    const subjectId = req.query.subjectId && req.query.subjectId !== 'all' ? String(req.query.subjectId).trim() : null;
+
+    const conds = [];
+    const params = [];
+    let pIdx = 1;
+
+    if (scope === 'unmapped') {
+      conds.push(`review_status = 'unmapped'`);
+    } else if (scope === 'pending_review') {
+      conds.push(`review_status = 'pending_review'`);
+    } else if (scope === 'needs_review') {
+      conds.push(`review_status IN ('unmapped', 'pending_review')`);
+    }
+    // scope === 'all' => کل سوالات بانک (حتی برای بازبینی چنددوره‌ای مجدد)
+
+    if (subjectId) {
+      conds.push(`subject_id = $${pIdx++}`);
+      params.push(subjectId);
+    }
+
+    const whereClause = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const r = await query(
+      `SELECT id, subject_id, review_status
+       FROM questions
+       ${whereClause}
+       ORDER BY subject_id ASC, CASE review_status WHEN 'unmapped' THEN 0 WHEN 'pending_review' THEN 1 ELSE 2 END, id ASC`,
+      params
+    );
+
+    const bySubjectMap = new Map();
+    const questionIds = [];
+    for (const row of r.rows) {
+      questionIds.push(row.id);
+      bySubjectMap.set(row.subject_id, (bySubjectMap.get(row.subject_id) || 0) + 1);
+    }
+
+    res.json({
+      scope,
+      subjectId: subjectId || 'all',
+      total: questionIds.length,
+      questionIds,
+      bySubject: Array.from(bySubjectMap.entries()).map(([sid, count]) => ({ subjectId: sid, count }))
+    });
+  } catch (err) {
+    console.error('Auto-tag queue error:', err);
+    res.status(500).json({ error: 'خطا در دریافت لیست کامل صف برچسب‌گذاری.' });
+  }
+});
+
+// اجرای موتور برچسب‌گذاری بسته‌مجموعه چنددوره (۲ یا ۳ دور بررسی AI + بازبینی مستقل + داوری نهایی)
+app.post('/api/admin/taxonomy/auto-tag', requireAdmin, adminBatchLimiter, async (req, res) => {
+  try {
+    const idx = getServerSyllabusIndex();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const mode = body.mode === 'ai' ? 'ai' : 'deterministic';
+    const scope = String(body.scope || 'needs_review').trim();
+    const passes = Math.max(2, Math.min(3, parseInt(body.passes, 10) || 2));
+    const subjectId = body.subjectId && body.subjectId !== 'all' ? String(body.subjectId).trim() : null;
+    const maxBatch = mode === 'ai' ? 12 : 250;
+    const questionIds = Array.isArray(body.questionIds)
+      ? body.questionIds.map(String).filter(Boolean).slice(0, maxBatch)
+      : null;
+    const limit = Math.min(maxBatch, Math.max(1, parseInt(body.limit, 10) || (mode === 'ai' ? 6 : 120)));
+
+    let targetRows = [];
+    if (questionIds && questionIds.length > 0) {
+      const r = await query(
+        `SELECT id, subject_id, subtopic, stem, options, explanation, reference
+         FROM questions
+         WHERE id = ANY($1::text[])
+         ORDER BY subject_id ASC, id ASC`,
+        [questionIds]
+      );
+      targetRows = r.rows;
+    } else {
+      const conds = [];
+      const params = [];
+      let pIdx = 1;
+      if (scope === 'unmapped') {
+        conds.push(`review_status = 'unmapped'`);
+      } else if (scope === 'pending_review') {
+        conds.push(`review_status = 'pending_review'`);
+      } else if (scope !== 'all') {
+        conds.push(`review_status IN ('unmapped', 'pending_review')`);
+      }
+      if (subjectId) {
+        conds.push(`subject_id = $${pIdx++}`);
+        params.push(subjectId);
+      }
+      params.push(limit);
+      const whereClause = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+      const r = await query(
+        `SELECT id, subject_id, subtopic, stem, options, explanation, reference
+         FROM questions
+         ${whereClause}
+         ORDER BY subject_id ASC, CASE review_status WHEN 'unmapped' THEN 0 WHEN 'pending_review' THEN 1 ELSE 2 END, created_at DESC
+         LIMIT $${pIdx}`,
+        params
+      );
+      targetRows = r.rows;
+    }
+
+    let verifiedCount = 0;
+    let pendingCount = 0;
+    let unmappedCount = 0;
+    let consensusCount = 0;
+    let correctedInAuditCount = 0;
+    let usedFallbackCount = 0;
+    let fallbackError = null;
+    let engineInfo = null;
+    const processed = [];
+
+    if (mode === 'ai' && targetRows.length > 0) {
+      const aiConfig = await loadAiConfig();
+      const batchOut = await aiAutoTagBatchMultiPass({
+        config: aiConfig,
+        syllabusIndex: idx,
+        questions: targetRows,
+        passes
+      });
+      engineInfo = batchOut.engineInfo;
+      fallbackError = batchOut.lastFallbackError;
+
+      for (const q of targetRows) {
+        const result = batchOut.resultsById.get(q.id) || autoTagRecordClosedSet(idx, {
+          subjectId: q.subject_id,
+          subtopic: q.subtopic,
+          stem: q.stem,
+          options: Array.isArray(q.options) ? q.options : [],
+          explanation: q.explanation,
+          reference: q.reference
+        });
+
+        await query(
+          `UPDATE questions
+           SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3, updated_at = NOW()
+           WHERE id = $4`,
+          [JSON.stringify(result.concept_ids), result.mapping_confidence, result.review_status, q.id]
+        );
+
+        if (result.review_status === 'verified') verifiedCount += 1;
+        else if (result.review_status === 'pending_review') pendingCount += 1;
+        else unmappedCount += 1;
+        if (result.consensus) consensusCount += 1;
+        if (result.changedInAudit) correctedInAuditCount += 1;
+        if (result.source === 'deterministic_fallback') usedFallbackCount += 1;
+
+        processed.push({
+          id: q.id,
+          subjectId: q.subject_id,
+          conceptIds: result.concept_ids,
+          mappingConfidence: result.mapping_confidence,
+          reviewStatus: result.review_status,
+          passesRun: result.passesRun || passes,
+          consensus: Boolean(result.consensus),
+          changedInAudit: Boolean(result.changedInAudit),
+          auditNote: result.auditNote || '',
+          source: result.source || 'ai_multipass',
+          routedSubjectCodes: result.routedSubjectCodes || []
+        });
+      }
+    } else {
+      for (const q of targetRows) {
+        const result = autoTagRecordClosedSet(idx, {
+          subjectId: q.subject_id,
+          subtopic: q.subtopic,
+          stem: q.stem,
+          options: Array.isArray(q.options) ? q.options : [],
+          explanation: q.explanation,
+          reference: q.reference
+        });
+
+        await query(
+          `UPDATE questions
+           SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3, updated_at = NOW()
+           WHERE id = $4`,
+          [JSON.stringify(result.concept_ids), result.mapping_confidence, result.review_status, q.id]
+        );
+
+        if (result.review_status === 'verified') verifiedCount += 1;
+        else if (result.review_status === 'pending_review') pendingCount += 1;
+        else unmappedCount += 1;
+
+        processed.push({
+          id: q.id,
+          subjectId: q.subject_id,
+          conceptIds: result.concept_ids,
+          mappingConfidence: result.mapping_confidence,
+          reviewStatus: result.review_status,
+          passesRun: 1,
+          consensus: false,
+          changedInAudit: false,
+          source: 'deterministic',
+          routedSubjectCodes: result.routedSubjectCodes || []
+        });
+      }
+    }
+
+    res.json({
+      mode,
+      passes: mode === 'ai' ? passes : 1,
+      processedCount: processed.length,
+      verifiedCount,
+      pendingCount,
+      unmappedCount,
+      consensusCount,
+      correctedInAuditCount,
+      usedFallbackCount,
+      fallbackError,
+      engineInfo,
+      items: processed,
+      message: `${processed.length} سوال برچسب‌گذاری شد (${verifiedCount} تایید قطعی، ${correctedInAuditCount} اصلاح در دور بازبینی، ${pendingCount} نیازمند بررسی، ${unmappedCount} بدون تطابق).`
+    });
+  } catch (err) {
+    console.error('Auto-tag taxonomy error:', err);
+    res.status(err.status || 500).json({ error: err.message || 'خطا در اجرای موتور برچسب‌گذاری بسته‌مجموعه.' });
   }
 });
 

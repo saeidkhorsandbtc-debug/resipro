@@ -474,7 +474,8 @@ function updateHeaderAndNav() {
     bookmarks: ['بوکمارک‌ها و یادداشت‌ها', 'تفکیک مبحثی هوشمند و یادداشت شخصی'],
     'daily-report': ['گزارش عملکرد روزانه', 'آنالیز ساعت مطالعه و تعداد تست'],
     'study-assistant': ['دستیار مطالعه شخصی', 'تحلیل ۲۷ زمینه، چارت و نقشه راه ۷روزه'],
-    'ai-generator': ['موتور سوال‌ساز هوشمند کنکوری', 'تولید تست بالینی از درسنامه با تطبیق سوالات واقعی کشوری']
+    'ai-generator': ['موتور سوال‌ساز هوشمند کنکوری', 'تولید تست بالینی از درسنامه با تطبیق سوالات واقعی کشوری'],
+    syllabus: ['درختواره سرفصل دوره ۵۴', '۱۹ درس قفل‌شده · ۱۱۰ فصل · ۴۶۷ میکرومبحث با امتیاز High-Yield']
   };
   const [t, s] = titles[state.currentView] || titles.home;
   $('#headerTitle').textContent = t;
@@ -668,6 +669,15 @@ function renderHome() {
     </div>
 
     <div class="bento-grid" style="margin-bottom:14px;">
+      <div class="tile" id="tileSyllabus">
+        <div class="tile-head-row">
+          <div class="tile-icon-box tone-accent">${renderIconSafe('specialties', { size: 23 })}</div>
+          <span class="tile-kicker accent">۴۶۷ مبحث</span>
+        </div>
+        <div class="tile-title">درختواره سرفصل دوره ۵۴</div>
+        <div class="tile-sub">۱۹ درس، ۱۱۰ فصل، جستجوی آنی کلیدواژه، پیوندهای افتراقی و اولویت High-Yield</div>
+      </div>
+
       <div class="tile" id="tileCapsules">
         <div class="tile-head-row">
           <div class="tile-icon-box tone-emerald">${renderIconSafe('capsules', { size: 23 })}</div>
@@ -853,6 +863,7 @@ function renderHome() {
   $('#tileHeatmap')?.addEventListener('click', () => navigate('study-assistant'));
   $('#homeRandomSampleBtn')?.addEventListener('click', () => { if (typeof openRandomSampleQuestionSheet === 'function') openRandomSampleQuestionSheet(); });
   $('#tileMindmaps')?.addEventListener('click', () => navigate('mindmaps'));
+  $('#tileSyllabus')?.addEventListener('click', () => navigate('syllabus'));
   $('#tileCapsules')?.addEventListener('click', () => navigate('capsules'));
   $('#tileSmartBuilder')?.addEventListener('click', () => { if (typeof openSmartExamBuilderSheet === 'function') openSmartExamBuilderSheet(); });
   $('#tileAiGenerator')?.addEventListener('click', () => navigate('ai-generator'));
@@ -2326,10 +2337,12 @@ async function renderAdmin() {
   }
 
   const d = state.adminOverview;
+  const needsReviewCount = (d.stats.pendingReviewQuestions || 0) + (d.stats.unmappedQuestions || 0);
   container.innerHTML = `
     <div class="admin-tabs">
       <button class="admin-tab-btn ${state.adminTab === 'overview' ? 'active' : ''}" data-atab="overview">داشبورد</button>
       <button class="admin-tab-btn ${state.adminTab === 'questions' ? 'active' : ''}" data-atab="questions">سوالات (${faNum(d.stats.totalQuestions)})</button>
+      <button class="admin-tab-btn ${state.adminTab === 'taxonomy' ? 'active' : ''}" data-atab="taxonomy">صف بازبینی تگ‌ها (${faNum(needsReviewCount)})</button>
       <button class="admin-tab-btn ${state.adminTab === 'lessons' ? 'active' : ''}" data-atab="lessons">درسنامه</button>
       <button class="admin-tab-btn ${state.adminTab === 'users' ? 'active' : ''}" data-atab="users">کاربران</button>
       <button class="admin-tab-btn ${state.adminTab === 'settings' ? 'active' : ''}" data-atab="settings">تنظیمات</button>
@@ -2344,6 +2357,9 @@ async function renderAdmin() {
 
   if (state.adminTab === 'overview') renderAdminOverviewTab(d);
   else if (state.adminTab === 'questions') renderAdminQuestionsTab();
+  else if (state.adminTab === 'taxonomy') {
+    if (typeof renderAdminTaxonomyQueueTab === 'function') renderAdminTaxonomyQueueTab();
+  }
   else if (state.adminTab === 'lessons') renderAdminLessonsTab();
   else if (state.adminTab === 'users') renderAdminUsersTab(d);
   else if (state.adminTab === 'settings') renderAdminSettingsTab(d);
@@ -2614,16 +2630,30 @@ async function renderAdminLessonsTab() {
   try {
     const res = await api('/api/admin/lessons');
     state.adminLessons = res.items || [];
+    const studioOpen = typeof adminAiLessonState !== 'undefined' && adminAiLessonState.open;
     body.innerHTML = `
-      <button class="btn btn-emerald btn-full" style="margin-bottom:12px;" id="admAddLBtn"><span class="material-symbols-rounded">post_add</span>انتشار درسنامه بالینی جدید</button>
+      <div class="adm-lessons-action-row">
+        <button type="button" class="btn btn-primary" id="admToggleAiLessonStudio">
+          <span class="material-symbols-rounded">auto_awesome</span>
+          ${studioOpen ? 'بستن استودیو تولید هوشمند درسنامه' : 'تولید هوشمند درسنامه از درختواره (concept_id)'}
+        </button>
+        <button type="button" class="btn btn-emerald" id="admAddLBtn">
+          <span class="material-symbols-rounded">post_add</span>
+          انتشار درسنامه دستی جدید
+        </button>
+      </div>
+      <div id="adminAiLessonStudioHost"></div>
       ${state.adminLessons.map(l => {
         const sub = state.subjects.find(s => s.id === l.subjectId);
+        const cids = Array.isArray(l.conceptIds) ? l.conceptIds : [];
         return `
           <div class="admin-list-item">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
-              <div style="display:flex;gap:5px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+              <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
                 <span class="tag tag-accent">${esc(sub?.name || l.subjectId)}</span>
                 ${l.isVip ? '<span class="tag tag-vip">VIP</span>' : '<span class="tag tag-free">رایگان</span>'}
+                ${l.ddxTable?.headers?.length ? '<span class="tag" style="background:var(--bg-surface-2);color:var(--text-secondary);">جدول DDx</span>' : ''}
+                ${cids.map(cid => `<code class="adm-lesson-cid">${esc(cid)}</code>`).join('')}
               </div>
               <div style="display:flex;gap:5px;">
                 <button class="icon-btn small" style="color:var(--accent);" data-edit-l="${l.id}"><span class="material-symbols-rounded" style="font-size:17px;">edit</span></button>
@@ -2635,6 +2665,22 @@ async function renderAdminLessonsTab() {
         `;
       }).join('')}
     `;
+
+    const studioHost = $('#adminAiLessonStudioHost', body);
+    if (studioOpen && typeof renderAdminAiLessonStudio === 'function') {
+      renderAdminAiLessonStudio(studioHost);
+    }
+
+    $('#admToggleAiLessonStudio', body)?.addEventListener('click', () => {
+      if (typeof adminAiLessonState === 'undefined' || typeof renderAdminAiLessonStudio !== 'function') return;
+      adminAiLessonState.open = !adminAiLessonState.open;
+      const btn = $('#admToggleAiLessonStudio', body);
+      if (btn) {
+        btn.innerHTML = `<span class="material-symbols-rounded">auto_awesome</span>${adminAiLessonState.open ? 'بستن استودیو تولید هوشمند درسنامه' : 'تولید هوشمند درسنامه از درختواره (concept_id)'}`;
+      }
+      renderAdminAiLessonStudio(studioHost);
+    });
+
     $('#admAddLBtn').addEventListener('click', () => openLessonFormSheet(null));
     $$('[data-edit-l]').forEach(btn => btn.addEventListener('click', () => {
       const target = state.adminLessons.find(x => x.id === btn.dataset.editL);
@@ -3773,6 +3819,7 @@ function renderCurrentView() {
     case 'daily-report': if (typeof renderDailyReportView === 'function') renderDailyReportView(); break;
     case 'study-assistant': if (typeof renderStudyAssistantView === 'function') renderStudyAssistantView(); break;
     case 'ai-generator': if (typeof renderAiGeneratorView === 'function') renderAiGeneratorView(); break;
+    case 'syllabus': if (typeof renderSyllabusView === 'function') renderSyllabusView(); break;
   }
 }
 
