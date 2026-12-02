@@ -609,16 +609,18 @@ input, textarea, .selectable-text {
 }
 .app-view.active {
   display: block;
-  animation: viewEnter 0.2s var(--ease-out);
+}
+html[data-motion="on"] .app-view.active {
+  animation: viewEnter 0.24s var(--ease-out) both;
 }
 @keyframes viewEnter {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; transform: translate3d(0, 10px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
 /* افکت موج ملایم */
 .ripple-host { position: relative; overflow: hidden; }
-.ripple-wave { position: absolute; border-radius: 50%; background: rgba(13, 92, 145, 0.12); transform: scale(0); animation: rippleAnim 0.45s ease-out; pointer-events: none; }
+.ripple-wave { position: absolute; border-radius: 50%; background: rgba(13, 92, 145, 0.14); transform: scale(0); animation: rippleAnim 0.45s ease-out; pointer-events: none; }
 html[data-theme="dark"] .ripple-wave { background: rgba(255, 255, 255, 0.16); }
 @keyframes rippleAnim { to { transform: scale(3.2); opacity: 0; } }
 
@@ -859,14 +861,7 @@ html[data-theme="dark"] .ripple-wave { background: rgba(255, 255, 255, 0.16); }
   display: flex;
   flex-direction: column;
   gap: 6px;
-  transition: transform 0.16s var(--ease-out), border-color 0.16s ease, box-shadow 0.16s ease;
 }
-.tile:hover {
-  border-color: var(--border-strong);
-  box-shadow: var(--shadow-hover);
-  transform: translateY(-2px);
-}
-.tile:active { transform: scale(0.985); }
 .tile-wide { grid-column: 1 / -1; }
 
 .tile-head-row {
@@ -1596,7 +1591,7 @@ html[data-theme="dark"] .btn-primary {
 
 .admin-tabs {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 4px;
   margin-bottom: 14px;
   background: var(--bg-surface);
@@ -1609,11 +1604,14 @@ html[data-theme="dark"] .btn-primary {
   border: none;
   background: transparent;
   color: var(--text-secondary);
-  padding: 6px 4px;
+  padding: 6px 6px;
   border-radius: 9px;
   font-size: 0.72rem;
   font-weight: 700;
   cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .admin-tab-btn.active { background: var(--accent); color: #ffffff; }
 
@@ -2150,23 +2148,16 @@ html[data-theme="amoled"] .exp-seg.exp-hl-rose { background: rgba(244, 63, 94, 0
 
 /* ================= موبایل (<768px) ================= */
 @media (max-width: 767px) {
-  .app-body { padding: 12px 13px 82px; }
+  .top-bar { height: 54px; padding: env(safe-area-inset-top, 0px) 12px 0; }
+  .bottom-nav { height: calc(60px + env(safe-area-inset-bottom, 0px)); padding: 4px 6px env(safe-area-inset-bottom, 4px); }
+  .app-body { padding: 12px 13px 78px; }
   .hero-editorial {
     grid-template-columns: minmax(0, 1fr);
   }
   .hero-visual-slot {
-    order: -1;
-    min-height: 152px;
-    max-height: 172px;
-    border-right: none;
-    border-bottom: 1px solid var(--border-subtle);
+    display: none;
   }
-  .hero-visual-slot.lineart-art-frame img,
-  .visual-banner-media.lineart-art-frame img {
-    object-fit: contain;
-    padding: 6px;
-  }
-  .hero-editorial-body { padding: 15px; gap: 12px; }
+  .hero-editorial-body { padding: 14px; gap: 11px; }
   .hero-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .hero-actions .btn { padding: 10px 10px; font-size: 0.78rem; }
 
@@ -2185,9 +2176,12 @@ html[data-theme="amoled"] .exp-seg.exp-hl-rose { background: rgba(244, 63, 94, 0
   .tile { padding: 13px; }
   .heatmap-grid { grid-template-columns: minmax(0, 1fr); }
   .skeleton-grid { grid-template-columns: minmax(0, 1fr); }
+  .admin-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
   .util-btn-label { display: none; }
   .util-btn { padding: 6px 9px; min-width: 40px; justify-content: center; }
+  .section-link { min-height: 40px; display: inline-flex; align-items: center; padding: 6px 8px; }
+  .filter-chip { min-height: 40px; padding: 8px 14px; }
 
   /* Bottom Sheet بومی در موبایل */
   .sheet-overlay { align-items: flex-end; padding: 0; }
@@ -2282,16 +2276,18 @@ html[data-theme="amoled"] .lineart-art-frame img {
   filter: invert(0.91) hue-rotate(182deg) saturate(1.22) brightness(0.92);
 }
 
-/* نور ردیاب Fluent Reveal روی کارت‌ها، دکمه‌ها و ناوبری */
+/* نور ردیاب Fluent Reveal روی کارت‌ها، کاشی‌های مترو، دکمه‌ها و ناوبری */
 .tile,
+.metro-tile,
 .subject-tile,
 .capsule-card,
 .review-box-card {
   position: relative;
   overflow: hidden;
-  transition: transform 0.28s var(--ease-spring), border-color 0.22s var(--ease-ios), box-shadow 0.28s var(--ease-ios), background 0.22s ease;
+  transition: transform 0.24s var(--ease-spring), border-color 0.2s var(--ease-ios), box-shadow 0.24s var(--ease-ios), background 0.2s ease;
 }
 .tile::before,
+.metro-tile::before,
 .subject-tile::before,
 .capsule-card::before,
 .review-box-card::before,
@@ -2307,6 +2303,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
   z-index: 0;
 }
 .tile.fluent-lit::before,
+.metro-tile.fluent-lit::before,
 .subject-tile.fluent-lit::before,
 .capsule-card.fluent-lit::before,
 .review-box-card.fluent-lit::before,
@@ -2314,6 +2311,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
   opacity: 1;
 }
 .tile > *,
+.metro-tile > *,
 .subject-tile > *,
 .capsule-card > *,
 .review-box-card > *,
@@ -2321,12 +2319,15 @@ html[data-theme="amoled"] .lineart-art-frame img {
   position: relative;
   z-index: 1;
 }
-.tile:hover {
+.tile:hover,
+.metro-tile:hover {
   border-color: var(--fluent-border-glow);
-  transform: translateY(-3px);
+  box-shadow: var(--shadow-hover);
+  transform: translate3d(0, -3px, 0);
 }
-.tile:active {
-  transform: scale(0.975);
+.tile:active,
+.metro-tile:active {
+  transform: scale(0.97);
 }
 
 /* جعبه آیکون کلینیکال دوگانه با هایلایت لبه‌بالا و فنر iOS */
@@ -2336,19 +2337,21 @@ html[data-theme="amoled"] .lineart-art-frame img {
   box-shadow: inset 0 1px 0 var(--specular-top);
   transition: transform 0.32s var(--ease-spring), box-shadow 0.26s var(--ease-ios), background 0.24s ease;
 }
-.tile-icon-box.tone-accent, .capsule-pill-icon.tone-accent { border-color: var(--accent-border); }
-.tile-icon-box.tone-emerald, .capsule-pill-icon.tone-emerald { border-color: var(--emerald-border); }
-.tile-icon-box.tone-amber, .capsule-pill-icon.tone-amber { border-color: var(--amber-border); }
-.tile-icon-box.tone-rose, .capsule-pill-icon.tone-rose { border-color: var(--rose-border); }
-.tile-icon-box.tone-violet, .capsule-pill-icon.tone-violet { border-color: var(--violet-border); }
+.tile-icon-box.tone-accent, .metro-icon-badge.tone-accent, .capsule-pill-icon.tone-accent { border-color: var(--accent-border); }
+.tile-icon-box.tone-emerald, .metro-icon-badge.tone-emerald, .capsule-pill-icon.tone-emerald { border-color: var(--emerald-border); }
+.tile-icon-box.tone-amber, .metro-icon-badge.tone-amber, .capsule-pill-icon.tone-amber { border-color: var(--amber-border); }
+.tile-icon-box.tone-rose, .metro-icon-badge.tone-rose, .capsule-pill-icon.tone-rose { border-color: var(--rose-border); }
+.tile-icon-box.tone-violet, .metro-icon-badge.tone-violet, .capsule-pill-icon.tone-violet { border-color: var(--violet-border); }
 
 .tile:hover .tile-icon-box,
+.metro-tile:hover .metro-icon-badge,
 .capsule-card:hover .capsule-pill-icon,
 .review-box-card:hover .tile-icon-box {
   transform: scale(1.08) translateY(-1px);
   box-shadow: inset 0 1px 0 var(--specular-top), 0 8px 18px -8px rgba(13, 92, 145, 0.28);
 }
 .tile:hover .med-ico .ico-fill,
+.metro-tile:hover .med-ico .ico-fill,
 .subject-tile:hover .med-ico .ico-fill,
 .capsule-card:hover .med-ico .ico-fill,
 .side-nav-btn:hover .med-ico .ico-fill,
@@ -2362,6 +2365,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
   transition: transform 0.28s var(--ease-spring), color 0.2s ease;
 }
 .tile:hover .tile-chevron,
+.metro-tile:hover .tile-chevron,
 .capsule-card:hover .tile-chevron {
   transform: translateX(-4px);
   color: var(--accent) !important;
@@ -2448,12 +2452,14 @@ html[data-theme="amoled"] .lineart-art-frame img {
 
 /* ۳) کپسول میکرومبحثی: شناوری و جرقه مولکولی */
 .tile:hover .ico-anim-capsule .ico-pill-body,
+.metro-tile:hover .ico-anim-capsule .ico-pill-body,
 .side-nav-btn:hover .ico-anim-capsule .ico-pill-body,
 .btn:hover .ico-anim-capsule .ico-pill-body {
   transform-origin: 12px 12px;
   animation: medCapsuleFloat 0.65s var(--ease-spring);
 }
 .tile:hover .ico-anim-capsule .ico-pill-spark,
+.metro-tile:hover .ico-anim-capsule .ico-pill-spark,
 .side-nav-btn:hover .ico-anim-capsule .ico-pill-spark,
 .btn:hover .ico-anim-capsule .ico-pill-spark {
   transform-origin: center;
@@ -2467,16 +2473,19 @@ html[data-theme="amoled"] .lineart-art-frame img {
 
 /* ۴) مدومایند: پالس گره‌های سیناپسی */
 .tile:hover .ico-anim-nodes .ico-node-1,
+.metro-tile:hover .ico-anim-nodes .ico-node-1,
 .side-nav-btn:hover .ico-anim-nodes .ico-node-1 {
   transform-origin: center;
   animation: medNodePulse 0.6s var(--ease-spring) 0s;
 }
 .tile:hover .ico-anim-nodes .ico-node-2,
+.metro-tile:hover .ico-anim-nodes .ico-node-2,
 .side-nav-btn:hover .ico-anim-nodes .ico-node-2 {
   transform-origin: center;
   animation: medNodePulse 0.6s var(--ease-spring) 0.1s;
 }
 .tile:hover .ico-anim-nodes .ico-node-3,
+.metro-tile:hover .ico-anim-nodes .ico-node-3,
 .side-nav-btn:hover .ico-anim-nodes .ico-node-3 {
   transform-origin: center;
   animation: medNodePulse 0.6s var(--ease-spring) 0.2s;
@@ -2488,16 +2497,19 @@ html[data-theme="amoled"] .lineart-art-frame img {
 
 /* ۵) آزمون‌ساز ۳موده و رندوم: لغزش اسلایدرها */
 .tile:hover .ico-anim-sliders .ico-slider-top,
+.metro-tile:hover .ico-anim-sliders .ico-slider-top,
 .side-nav-btn:hover .ico-anim-sliders .ico-slider-top,
 .btn:hover .ico-anim-sliders .ico-slider-top {
   animation: medSlideRight 0.52s var(--ease-spring);
 }
 .tile:hover .ico-anim-sliders .ico-slider-mid,
+.metro-tile:hover .ico-anim-sliders .ico-slider-mid,
 .side-nav-btn:hover .ico-anim-sliders .ico-slider-mid,
 .btn:hover .ico-anim-sliders .ico-slider-mid {
   animation: medSlideLeft 0.52s var(--ease-spring) 0.06s;
 }
 .tile:hover .ico-anim-sliders .ico-slider-bot,
+.metro-tile:hover .ico-anim-sliders .ico-slider-bot,
 .side-nav-btn:hover .ico-anim-sliders .ico-slider-bot {
   animation: medSlideRight 0.52s var(--ease-spring) 0.12s;
 }
@@ -2512,6 +2524,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
 
 /* ۶) تیک آزمون‌ها و مراحل: رسم خط تیک */
 .tile:hover .ico-anim-check .ico-check-path,
+.metro-tile:hover .ico-anim-check .ico-check-path,
 .side-nav-btn:hover .ico-anim-check .ico-check-path,
 .nav-item.active .ico-anim-check .ico-check-path,
 .btn:hover .ico-anim-check .ico-check-path {
@@ -2525,6 +2538,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
 
 /* ۷) باکس‌های مرور و دانلود: بالا آمدن کارت از باکس */
 .tile:hover .ico-anim-lift .ico-card-lift,
+.metro-tile:hover .ico-anim-lift .ico-card-lift,
 .side-nav-btn:hover .ico-anim-lift .ico-card-lift,
 .util-btn:hover .ico-anim-lift .ico-card-lift {
   animation: medCardLift 0.52s var(--ease-spring);
@@ -2536,6 +2550,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
 
 /* ۸) دستیار مطالعه ۲۷بعدی: چرخش رادار تشخیصی */
 .tile:hover .ico-anim-radar .ico-radar-sweep,
+.metro-tile:hover .ico-anim-radar .ico-radar-sweep,
 .side-nav-btn:hover .ico-anim-radar .ico-radar-sweep {
   transform-origin: 12px 12px;
   animation: medRadarSweep 0.85s var(--ease-ios);
@@ -2547,18 +2562,21 @@ html[data-theme="amoled"] .lineart-art-frame img {
 
 /* ۹) نمودار عملکرد روزانه و آمار: رشد پله‌ای ستون‌ها */
 .tile:hover .ico-anim-bars .ico-bar-1,
+.metro-tile:hover .ico-anim-bars .ico-bar-1,
 .side-nav-btn:hover .ico-anim-bars .ico-bar-1,
 .nav-item.active .ico-anim-bars .ico-bar-1 {
   transform-origin: center bottom;
   animation: medBarRise 0.52s var(--ease-spring) 0s;
 }
 .tile:hover .ico-anim-bars .ico-bar-2,
+.metro-tile:hover .ico-anim-bars .ico-bar-2,
 .side-nav-btn:hover .ico-anim-bars .ico-bar-2,
 .nav-item.active .ico-anim-bars .ico-bar-2 {
   transform-origin: center bottom;
   animation: medBarRise 0.52s var(--ease-spring) 0.08s;
 }
 .tile:hover .ico-anim-bars .ico-bar-3,
+.metro-tile:hover .ico-anim-bars .ico-bar-3,
 .side-nav-btn:hover .ico-anim-bars .ico-bar-3,
 .nav-item.active .ico-anim-bars .ico-bar-3 {
   transform-origin: center bottom;
@@ -2572,6 +2590,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
 
 /* ۱۰) بوکمارک: جهش فنری روبان */
 .tile:hover .ico-anim-ribbon .ico-ribbon,
+.metro-tile:hover .ico-anim-ribbon .ico-ribbon,
 .side-nav-btn:hover .ico-anim-ribbon .ico-ribbon {
   transform-origin: 12px 4px;
   animation: medRibbonPop 0.52s var(--ease-spring);
@@ -2584,6 +2603,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
 
 /* ۱۱) شبیه‌ساز کشوری: حرکت عقربه کرنومتر */
 .tile:hover .ico-anim-timer .ico-hand,
+.metro-tile:hover .ico-anim-timer .ico-hand,
 .btn:hover .ico-anim-timer .ico-hand {
   transform-origin: 12px 13.2px;
   animation: medTimerTick 0.6s var(--ease-spring);
@@ -2596,6 +2616,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
 
 /* ۱۲) تغییرات ۵۴، رعدوبرق و ماه شبانه: درخشش ستاره */
 .tile:hover .ico-anim-spark .ico-spark-star,
+.metro-tile:hover .ico-anim-spark .ico-spark-star,
 .btn:hover .ico-anim-spark .ico-spark-star,
 .util-btn:hover .ico-anim-spark .ico-spark-star,
 .review-box-card:hover .ico-anim-spark .ico-spark-star {
@@ -2610,6 +2631,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
 
 /* ۱۳) درسنامه و DDx: ورق‌زدن ملایم کتاب */
 .tile:hover .ico-anim-book .ico-book-leaf,
+.metro-tile:hover .ico-anim-book .ico-book-leaf,
 .side-nav-btn:hover .ico-anim-book .ico-book-leaf,
 .nav-item.active .ico-anim-book .ico-book-leaf,
 .btn:hover .ico-anim-book .ico-book-leaf,
@@ -2625,6 +2647,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
 
 /* ۱۴) مرور هوشمند FSRS و خورشید تم روشن: چرخش مداری نرم */
 .tile:hover .ico-anim-orbit .ico-orbit-ring,
+.metro-tile:hover .ico-anim-orbit .ico-orbit-ring,
 .util-btn:hover .ico-anim-orbit .ico-orbit-ring,
 .review-box-card:hover .ico-anim-orbit .ico-orbit-ring {
   transform-origin: 12px 12px;
@@ -2693,7 +2716,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
   gap: 10px;
   padding-bottom: 12px;
   margin-bottom: 12px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-subtle);
 }
 .bulk-intro-text {
   font-size: 0.78rem;
@@ -2716,8 +2739,8 @@ html[data-theme="amoled"] .lineart-art-frame img {
   margin-bottom: 12px;
   padding: 12px;
   border-radius: 14px;
-  border: 1px solid var(--border);
-  background: var(--bg-soft);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-2);
 }
 .bulk-guide-head {
   font-size: 0.73rem;
@@ -2736,8 +2759,8 @@ html[data-theme="amoled"] .lineart-art-frame img {
   gap: 6px;
   padding: 5px 9px;
   border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
   color: var(--text-primary);
   font-family: inherit;
   font-size: 0.71rem;
@@ -2784,7 +2807,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
 .bulk-diagnostics {
   margin: 12px 0 14px;
   padding-top: 12px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--border-subtle);
 }
 .bulk-source-meta {
   display: flex;
@@ -2807,7 +2830,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
   font-size: 0.75rem;
   line-height: 1.65;
   margin-bottom: 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-subtle);
 }
 .bulk-alert .material-symbols-rounded {
   font-size: 18px;
@@ -2835,9 +2858,9 @@ html[data-theme="amoled"] .lineart-art-frame img {
 .bulk-kpi-strip {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
-  background: var(--bg-soft);
+  background: var(--bg-surface-2);
   overflow: hidden;
   margin-bottom: 12px;
 }
@@ -2846,7 +2869,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
   flex-direction: column;
   gap: 3px;
   padding: 10px 10px;
-  border-left: 1px solid var(--border);
+  border-left: 1px solid var(--border-subtle);
 }
 .bulk-kpi-item:last-child {
   border-left: none;
@@ -2897,8 +2920,8 @@ html[data-theme="amoled"] .lineart-art-frame img {
   display: inline-flex;
   padding: 3px;
   border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--bg-soft);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-2);
   gap: 3px;
 }
 .bulk-seg-btn {
@@ -2916,7 +2939,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
   transition: background 0.16s ease, color 0.16s ease;
 }
 .bulk-seg-btn.active {
-  background: var(--bg-elevated);
+  background: var(--bg-surface);
   color: var(--accent);
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }
@@ -2934,8 +2957,8 @@ html[data-theme="amoled"] .lineart-art-frame img {
   gap: 4px;
 }
 .bulk-tab-btn {
-  border: 1px solid var(--border);
-  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
   color: var(--text-secondary);
   font-family: inherit;
   font-size: 0.72rem;
@@ -2956,11 +2979,11 @@ html[data-theme="amoled"] .lineart-art-frame img {
   gap: 6px;
 }
 .bulk-preview-table-wrap {
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
   overflow: auto;
   max-height: 300px;
-  background: var(--bg-elevated);
+  background: var(--bg-surface);
 }
 .bulk-preview-table {
   width: 100%;
@@ -2972,16 +2995,16 @@ html[data-theme="amoled"] .lineart-art-frame img {
   position: sticky;
   top: 0;
   z-index: 1;
-  background: var(--bg-soft);
+  background: var(--bg-surface-2);
   color: var(--text-secondary);
   font-weight: 700;
   padding: 9px 10px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-subtle);
   white-space: nowrap;
 }
 .bulk-preview-table td {
   padding: 8px 10px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-subtle);
   vertical-align: top;
   color: var(--text-primary);
 }
@@ -3047,7 +3070,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
 .bulk-more-wrap {
   padding: 10px;
   text-align: center;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--border-subtle);
 }
 .bulk-footer-actions {
   margin-top: 8px;
@@ -3074,7 +3097,7 @@ html[data-theme="amoled"] .lineart-art-frame img {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .bulk-kpi-item {
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid var(--border-subtle);
   }
 }
 
@@ -4300,8 +4323,506 @@ html[data-theme="amoled"] .lineart-art-frame img {
   }
 }
 
+/* =====================================================================
+   منوی خانه کاشی زنده مترو + عمق آکریلیک فلوئنت + کنترل جهانی پویانمایی
+   Windows Phone Live Tiles + Fluent Design Acrylic System
+   ===================================================================== */
+
+/* عمق پس‌زمینه لطیف برای جلوه شفاف آکریلیک در ۳ تم */
+.app-shell {
+  background:
+    radial-gradient(680px 360px at 86% -4%, var(--accent-soft), transparent 68%),
+    radial-gradient(520px 320px at 8% 22%, var(--emerald-soft), transparent 72%),
+    var(--bg-app);
+}
+html[data-theme="paper"] .app-shell {
+  background:
+    radial-gradient(640px 340px at 85% 0%, rgba(15, 86, 128, 0.06), transparent 70%),
+    var(--bg-app);
+}
+html[data-theme="dark"] .app-shell {
+  background:
+    radial-gradient(760px 420px at 86% -6%, rgba(56, 189, 248, 0.11), transparent 68%),
+    radial-gradient(560px 360px at 10% 24%, rgba(16, 185, 129, 0.08), transparent 72%),
+    var(--bg-app);
+}
+
+/* هدر فرماندهی فلوئنت آکریلیک در خانه */
+.fluent-hero-panel {
+  background: var(--bg-glass);
+  backdrop-filter: blur(22px) saturate(185%);
+  -webkit-backdrop-filter: blur(22px) saturate(185%);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-tile);
+  margin-bottom: 16px;
+}
+.fluent-hero-panel .hero-visual-slot,
+.fluent-hero-panel .hero-visual-slot.lineart-art-frame {
+  background: transparent;
+  border-right: none;
+}
+.fluent-hero-panel .hero-visual-slot img {
+  mix-blend-mode: multiply;
+}
+html[data-theme="dark"] .fluent-hero-panel .hero-visual-slot,
+html[data-theme="dark"] .fluent-hero-panel .hero-visual-slot.lineart-art-frame {
+  background: radial-gradient(circle at 50% 50%, rgba(56, 189, 248, 0.12) 0%, transparent 72%);
+}
+html[data-theme="dark"] .fluent-hero-panel .hero-visual-slot img {
+  filter: invert(0.95) hue-rotate(182deg) saturate(1.3) contrast(1.12);
+  mix-blend-mode: screen;
+}
+html[data-motion="on"] .fluent-hero-panel {
+  animation: metroHeroSlide 0.36s var(--ease-out) both;
+}
+@keyframes metroHeroSlide {
+  from { opacity: 0; transform: translate3d(0, 12px, 0) scale(0.99); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+
+/* گرید کاشی‌های زنده مترو (۶ ستون نامتقارن دسکتاپ | ۴ تبلت | ۲ موبایل) */
+.metro-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-auto-rows: minmax(146px, auto);
+  grid-auto-flow: dense;
+  gap: 11px;
+  margin-bottom: 18px;
+}
+
+.metro-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 13px 14px;
+  border-radius: 16px;
+  background: var(--bg-glass);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid var(--border-subtle);
+  box-shadow: inset 0 1px 0 var(--specular-top), 0 4px 16px -8px rgba(15, 28, 46, 0.14);
+  cursor: pointer;
+  text-align: right;
+  min-height: 146px;
+  contain: layout paint;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+html[data-theme="dark"] .metro-tile {
+  background: rgba(20, 31, 50, 0.78);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 10px 26px -14px rgba(0, 0, 0, 0.7);
+}
+html[data-theme="paper"] .metro-tile {
+  background: rgba(255, 252, 245, 0.86);
+}
+
+/* اندازه‌های کاشی مترو ویندوز فون */
+.metro-sq { grid-column: span 1; grid-row: span 1; }
+.metro-wide { grid-column: span 2; grid-row: span 1; }
+.metro-lg { grid-column: span 2; grid-row: span 2; min-height: 303px; padding: 17px 18px; }
+.metro-full { grid-column: 1 / -1; width: 100%; min-height: 82px; justify-content: center; }
+
+/* عمق رنگی آکریلیک فلوئنت برای کاشی‌های مترو */
+.metro-tone-accent {
+  background: linear-gradient(155deg, rgba(13, 92, 145, 0.14) 0%, var(--bg-glass) 70%);
+  border-color: var(--accent-border);
+}
+.metro-tone-emerald {
+  background: linear-gradient(155deg, rgba(4, 120, 87, 0.13) 0%, var(--bg-glass) 70%);
+  border-color: var(--emerald-border);
+}
+.metro-tone-amber {
+  background: linear-gradient(155deg, rgba(180, 83, 9, 0.13) 0%, var(--bg-glass) 70%);
+  border-color: var(--amber-border);
+}
+.metro-tone-rose {
+  background: linear-gradient(155deg, rgba(190, 18, 60, 0.12) 0%, var(--bg-glass) 70%);
+  border-color: var(--rose-border);
+}
+.metro-tone-violet {
+  background: linear-gradient(155deg, rgba(91, 33, 182, 0.12) 0%, var(--bg-glass) 70%);
+  border-color: var(--violet-border);
+}
+html[data-theme="dark"] .metro-tone-accent {
+  background: linear-gradient(155deg, rgba(56, 189, 248, 0.18) 0%, rgba(19, 29, 48, 0.82) 74%);
+}
+html[data-theme="dark"] .metro-tone-emerald {
+  background: linear-gradient(155deg, rgba(16, 185, 129, 0.18) 0%, rgba(19, 29, 48, 0.82) 74%);
+}
+html[data-theme="dark"] .metro-tone-amber {
+  background: linear-gradient(155deg, rgba(245, 158, 11, 0.18) 0%, rgba(19, 29, 48, 0.82) 74%);
+}
+html[data-theme="dark"] .metro-tone-rose {
+  background: linear-gradient(155deg, rgba(244, 63, 94, 0.18) 0%, rgba(19, 29, 48, 0.82) 74%);
+}
+html[data-theme="dark"] .metro-tone-violet {
+  background: linear-gradient(155deg, rgba(167, 139, 250, 0.18) 0%, rgba(19, 29, 48, 0.82) 74%);
+}
+
+/* پویانمایی ورود پله‌ای کاشی‌های مترو و درس‌ها */
+html[data-motion="on"] .metro-tile {
+  animation: metroTileEnter 0.42s var(--ease-out) calc(var(--tile-idx, 0) * 32ms) both;
+}
+html[data-motion="on"] .subject-tile {
+  animation: metroTileEnter 0.36s var(--ease-out) calc(var(--subj-idx, 0) * 20ms) both;
+}
+@keyframes metroTileEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* لایو تایل ویندوز فون: پنجره نمایش و چرخش نرم کارت‌ها */
+.live-tile-viewport {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  min-height: 100px;
+  overflow: hidden;
+}
+.metro-lg .live-tile-viewport {
+  min-height: 222px;
+}
+.live-tile-face {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 5px;
+  opacity: 0;
+  transform: translate3d(0, 26px, 0);
+  pointer-events: none;
+  will-change: transform, opacity;
+  transition: transform 0.36s var(--ease-out), opacity 0.22s ease;
+}
+.metro-lg .live-tile-face {
+  justify-content: space-between;
+  gap: 8px;
+}
+.live-tile-face.is-active {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  pointer-events: auto;
+  z-index: 2;
+  transition: transform 0.38s var(--ease-out) 0.08s, opacity 0.26s ease 0.08s;
+}
+.live-tile-face.is-exiting {
+  opacity: 0;
+  transform: translate3d(0, -18px, 0);
+  z-index: 1;
+  transition: transform 0.22s ease, opacity 0.16s ease;
+}
+.metro-tile[data-live-dir="side"] .live-tile-face {
+  transform: translate3d(0, 18px, 0) scale(0.985);
+}
+.metro-tile[data-live-dir="side"] .live-tile-face.is-active {
+  transform: translate3d(0, 0, 0) scale(1);
+}
+.metro-tile[data-live-dir="side"] .live-tile-face.is-exiting {
+  transform: translate3d(0, -14px, 0) scale(0.985);
+}
+
+.metro-head-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.metro-icon-badge {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+  box-shadow: inset 0 1px 0 var(--specular-top);
+  transition: transform 0.28s var(--ease-spring);
+}
+.metro-lg .metro-icon-badge {
+  width: 46px;
+  height: 46px;
+  border-radius: 13px;
+}
+.metro-tile:hover .metro-icon-badge {
+  transform: scale(1.08) translateY(-1px);
+}
+.metro-kicker {
+  font-size: 0.69rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.metro-kicker.accent { color: var(--accent); }
+.metro-kicker.emerald { color: var(--emerald-text); }
+.metro-kicker.amber { color: var(--amber-text); }
+.metro-kicker.rose { color: var(--rose-text); }
+.metro-kicker.violet { color: var(--violet-text); }
+
+.metro-title {
+  font-size: 0.87rem;
+  font-weight: 800;
+  color: var(--text-primary);
+  line-height: 1.42;
+}
+.metro-lg .metro-title {
+  font-size: 1.05rem;
+}
+.metro-sub {
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  line-height: 1.64;
+  padding-bottom: 2px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.metro-lg .metro-sub {
+  -webkit-line-clamp: 3;
+  font-size: 0.8rem;
+}
+.metro-big-stat {
+  font-family: var(--font-mono);
+  font-size: 1.75rem;
+  font-weight: 700;
+  line-height: 1.05;
+  color: var(--text-primary);
+}
+.metro-lg .metro-big-stat {
+  font-size: 2.35rem;
+}
+.metro-mini-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+}
+.metro-mini-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.metro-mini-cell span {
+  font-size: 0.66rem;
+  color: var(--text-muted);
+}
+.metro-mini-cell strong {
+  font-size: 0.88rem;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.metro-tile-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 4px;
+}
+.live-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.live-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--border-strong);
+  transition: width 0.24s var(--ease-spring), background 0.2s ease;
+}
+.live-dot.active {
+  width: 14px;
+  background: var(--accent);
+}
+.metro-live-hint {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* نوار تنظیمات ظاهر و پویانمایی در پروفایل */
+.settings-card {
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xl);
+  padding: 16px 18px;
+  box-shadow: var(--shadow-tile);
+  margin-bottom: 12px;
+}
+.settings-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.settings-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.94rem;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.settings-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+.settings-row-info {
+  min-width: 0;
+  flex: 1;
+}
+.settings-row-label {
+  font-size: 0.84rem;
+  font-weight: 800;
+  color: var(--text-primary);
+  margin-bottom: 2px;
+}
+.settings-row-desc {
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+.motion-switch {
+  position: relative;
+  width: 54px;
+  height: 30px;
+  min-width: 54px;
+  border-radius: 99px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+  padding: 3px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition: background 0.22s var(--ease-ios), border-color 0.22s ease;
+}
+.motion-switch-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  box-shadow: 0 2px 6px rgba(15, 28, 46, 0.25);
+  transform: translateX(0);
+  transition: transform 0.24s var(--ease-spring), background 0.2s ease;
+}
+.motion-switch[aria-checked="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.motion-switch[aria-checked="true"] .motion-switch-thumb {
+  background: var(--accent);
+  transform: translateX(-24px);
+}
+.motion-status-text {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--accent);
+}
+.motion-status-text.is-off {
+  color: var(--text-muted);
+}
+
+/* ریسپانسیو گرید کاشی‌های زنده مترو */
+@media (max-width: 1023px) {
+  .metro-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-auto-rows: minmax(144px, auto);
+    gap: 10px;
+  }
+  .metro-tile {
+    min-height: 144px;
+  }
+  .metro-lg {
+    grid-column: span 2;
+    grid-row: span 2;
+    min-height: 298px;
+  }
+}
+@media (max-width: 680px) {
+  .metro-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: minmax(140px, auto);
+    gap: 9px;
+  }
+  .metro-tile {
+    min-height: 140px;
+  }
+  .metro-sq { grid-column: span 1; grid-row: span 1; }
+  .metro-wide { grid-column: span 2; grid-row: span 1; }
+  .metro-lg {
+    grid-column: span 2;
+    grid-row: span 1;
+    min-height: 186px;
+    padding: 14px 15px;
+  }
+  .metro-lg .live-tile-viewport {
+    min-height: 136px;
+  }
+  .metro-lg .metro-big-stat {
+    font-size: 1.85rem;
+  }
+  .settings-row {
+    flex-wrap: wrap;
+  }
+}
+
+/* ================= کلید خاموش/روشن جهانی پویانمایی ================= */
+html[data-motion="off"] *,
+html[data-motion="off"] *::before,
+html[data-motion="off"] *::after {
+  animation: none !important;
+  transition-duration: 0.01ms !important;
+  transition-delay: 0ms !important;
+}
+html[data-motion="off"] .tile::before,
+html[data-motion="off"] .metro-tile::before,
+html[data-motion="off"] .subject-tile::before,
+html[data-motion="off"] .capsule-card::before,
+html[data-motion="off"] .review-box-card::before,
+html[data-motion="off"] .side-nav-btn::before,
+html[data-motion="off"] .ripple-wave {
+  display: none !important;
+}
+html[data-motion="off"] .live-tile-face.is-active {
+  transform: none !important;
+  opacity: 1 !important;
+}
+html[data-motion="off"] .live-tile-face:not(.is-active) {
+  display: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  html:not([data-motion="on"]) *,
+  html:not([data-motion="on"]) *::before,
+  html:not([data-motion="on"]) *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;

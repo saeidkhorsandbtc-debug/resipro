@@ -2,9 +2,19 @@
    رزیدنت‌پرو ۵۴ — نسخه ۲.۰ (PostgreSQL + آماده ۵۰۰۰+ سوال + موتور آزمون امن)
    ===================================================================== */
 
+function readInitialMotion() {
+  try {
+    const saved = localStorage.getItem('resipro_motion_v1');
+    if (saved === 'on' || saved === 'off') return saved === 'on';
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
+  } catch {}
+  return true;
+}
+
 const state = {
   token: localStorage.getItem('resipro_token') || null,
   theme: localStorage.getItem('resipro_theme_v3') || 'light',
+  motionEnabled: readInitialMotion(),
   focusMode: false,
   deferredPrompt: null,
   currentTab: 'home',
@@ -171,9 +181,11 @@ function showToast(message, type = 'info') {
   }, 2400);
 }
 
-// ================= انیمیشن کنفتی =================
+// ================= انیمیشن کنفتی (با احترام به کلید پویانمایی) =================
 function launchConfetti() {
+  if (!state.motionEnabled) return;
   const canvas = $('#confettiCanvas');
+  if (!canvas) return;
   const ctx = canvas.getContext('2d');
   canvas.width = window.innerWidth;
   canvas.height = window.innerHeight;
@@ -192,6 +204,10 @@ function launchConfetti() {
   }));
   let frame = 0;
   function step() {
+    if (!state.motionEnabled) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     let alive = false;
     for (const p of pieces) {
@@ -218,9 +234,140 @@ function launchConfetti() {
   requestAnimationFrame(step);
 }
 
+// ================= موتور کاشی زنده ویندوز فون (LiveTileEngine) =================
+const LiveTileEngine = (() => {
+  let intervalId = null;
+  let kickTimeoutId = null;
+  let cursor = 0;
+
+  function stopTimers() {
+    if (intervalId) {
+      clearInterval(intervalId);
+      intervalId = null;
+    }
+    if (kickTimeoutId) {
+      clearTimeout(kickTimeoutId);
+      kickTimeoutId = null;
+    }
+  }
+
+  function setTileFace(tile, nextIndex) {
+    const faces = $$('.live-tile-face', tile);
+    if (faces.length < 2) return;
+    const target = ((nextIndex % faces.length) + faces.length) % faces.length;
+    const current = Number(tile.dataset.faceIndex || 0);
+    if (current === target) return;
+
+    faces.forEach((face, idx) => {
+      face.classList.remove('is-exiting');
+      if (idx === current) {
+        face.classList.remove('is-active');
+        face.classList.add('is-exiting');
+      } else if (idx === target) {
+        face.classList.add('is-active');
+      } else {
+        face.classList.remove('is-active');
+      }
+    });
+
+    tile.dataset.faceIndex = String(target);
+    $$('.live-dot', tile).forEach((dot, idx) => {
+      dot.classList.toggle('active', idx === target);
+    });
+  }
+
+  function resetAllToPrimary() {
+    const root = $('#view-home');
+    if (!root) return;
+    $$('.metro-tile[data-live-faces]', root).forEach((tile) => {
+      const faces = $$('.live-tile-face', tile);
+      faces.forEach((face, idx) => {
+        face.classList.remove('is-exiting');
+        face.classList.toggle('is-active', idx === 0);
+      });
+      tile.dataset.faceIndex = '0';
+      $$('.live-dot', tile).forEach((dot, idx) => dot.classList.toggle('active', idx === 0));
+    });
+  }
+
+  function stepCycle() {
+    if (!state.motionEnabled || state.currentView !== 'home' || document.hidden) {
+      stopTimers();
+      return;
+    }
+    const tiles = $$('#view-home .metro-tile[data-live-faces]');
+    if (!tiles.length) return;
+
+    const first = tiles[cursor % tiles.length];
+    const secondIdx = (cursor + Math.max(2, Math.floor(tiles.length / 2))) % tiles.length;
+    const second = tiles[secondIdx];
+
+    if (first) setTileFace(first, Number(first.dataset.faceIndex || 0) + 1);
+    if (second && second !== first) setTileFace(second, Number(second.dataset.faceIndex || 0) + 1);
+    cursor = (cursor + 1) % tiles.length;
+  }
+
+  function sync() {
+    stopTimers();
+    if (!state.motionEnabled) {
+      resetAllToPrimary();
+      return;
+    }
+    if (state.currentView !== 'home' || document.hidden) return;
+    const tiles = $$('#view-home .metro-tile[data-live-faces]');
+    if (!tiles.length) return;
+
+    kickTimeoutId = setTimeout(() => {
+      if (state.motionEnabled && state.currentView === 'home' && !document.hidden) {
+        stepCycle();
+      }
+    }, 1500);
+    intervalId = setInterval(stepCycle, 2600);
+  }
+
+  return { sync, stopTimers, resetAllToPrimary, setTileFace };
+})();
+
+document.addEventListener('visibilitychange', () => LiveTileEngine.sync());
+
+// ================= کنترل جهانی پویانمایی (تنظیمات روشن / خاموش) =================
+function applyMotionSetting(enabled, { silent = false, persist = true } = {}) {
+  state.motionEnabled = Boolean(enabled);
+  const mode = state.motionEnabled ? 'on' : 'off';
+  document.documentElement.setAttribute('data-motion', mode);
+  if (persist) {
+    try { localStorage.setItem('resipro_motion_v1', mode); } catch {}
+  }
+
+  if (!state.motionEnabled) {
+    $$('.fluent-lit').forEach(el => el.classList.remove('fluent-lit'));
+    const canvas = $('#confettiCanvas');
+    if (canvas) canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+  }
+
+  $$('[data-motion-toggle]').forEach(btn => {
+    btn.setAttribute('aria-checked', state.motionEnabled ? 'true' : 'false');
+  });
+  $$('[data-motion-status]').forEach(el => {
+    el.textContent = state.motionEnabled ? 'روشن · پویانمایی و کاشی زنده فعال' : 'خاموش · حالت سریع و ثابت';
+    el.classList.toggle('is-off', !state.motionEnabled);
+  });
+
+  LiveTileEngine.sync();
+  if (!silent) {
+    showToast(
+      state.motionEnabled
+        ? 'پویانمایی‌ها و کاشی‌های زنده مترو فعال شدند'
+        : 'پویانمایی‌ها خاموش شدند؛ حالت سریع و بدون حرکت فعال است',
+      'info'
+    );
+  }
+}
+
 // ================= افکت لمسی iOS + نور ردیاب Fluent Reveal =================
 document.addEventListener('pointerdown', (e) => {
-  const host = e.target.closest('.ripple-host, .tile, .subject-tile, .lesson-card, .btn, .option-btn, .capsule-card, .review-box-card');
+  if (!state.motionEnabled) return;
+  const host = e.target.closest('.ripple-host, .tile, .metro-tile, .subject-tile, .lesson-card, .btn, .option-btn, .capsule-card, .review-box-card');
   if (!host) return;
   const rect = host.getBoundingClientRect();
   const size = Math.max(rect.width, rect.height) * 0.82;
@@ -240,7 +387,14 @@ document.addEventListener('pointerdown', (e) => {
   if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
   let activeEl = null;
   document.addEventListener('pointermove', (e) => {
-    const target = e.target.closest('.tile, .subject-tile, .capsule-card, .review-box-card, .side-nav-btn, .btn');
+    if (!state.motionEnabled) {
+      if (activeEl) {
+        activeEl.classList.remove('fluent-lit');
+        activeEl = null;
+      }
+      return;
+    }
+    const target = e.target.closest('.tile, .metro-tile, .subject-tile, .capsule-card, .review-box-card, .side-nav-btn, .btn');
     if (activeEl && activeEl !== target) {
       activeEl.classList.remove('fluent-lit');
       activeEl = null;
@@ -465,7 +619,7 @@ function updateHeaderAndNav() {
     'quiz-hub': ['مرکز تست و آزمون', `بانک ${faNum(state.bankStats.totalQuestions)} سوال با جستجو و فیلتر`],
     'quiz-runner': ['جلسه آزمون فعال', state.quiz?.mode === 'exam' ? 'شبیه‌ساز کشوری (+۳ / -۱)' : 'حالت آموزشی و مرور FSRS'],
     analytics: ['مرور هوشمند و آمار', 'الگوریتم FSRS و نقشه حرارتی دروس'],
-    profile: ['حساب کاربری و اشتراک', u ? u.phone : 'ورود یا فعال‌سازی VIP'],
+    profile: ['حساب کاربری و تنظیمات', u ? u.phone : 'ورود، اشتراک VIP و تنظیمات پویانمایی'],
     admin: ['پنل فرماندهی ادمین', 'مدیریت بانک تست، درسنامه و کاربران'],
     mindmaps: ['مدومایند بالینی', 'مایندمپ‌های سریع و کوییز پره‌مایندمپ'],
     capsules: ['کپسول میکرومبحثی', 'خلاصه، جدول جمع‌بندی و تست منتخب'],
@@ -511,6 +665,7 @@ function navigate(viewName, { pushHistory = true } = {}) {
 
   updateHeaderAndNav();
   renderCurrentView();
+  LiveTileEngine.sync();
 }
 
 $('#topBackBtn').addEventListener('click', () => {
@@ -575,21 +730,649 @@ function getMetrics() {
   };
 }
 
-// ================= ویو ۱: داشبورد کاشی‌وار (خانه) =================
+// ================= ویو ۱: منوی خانه کاشی زنده مترو + آکریلیک فلوئنت =================
+function buildLiveTileMarkup({ id, sizeCls, tone, idx, action, dir = 'up', footerHint = '', faces = [] }) {
+  const isLive = faces.length > 1;
+  const dotsHtml = isLive
+    ? `<span class="live-dots" aria-hidden="true">${faces.map((_, i) => `<span class="live-dot ${i === 0 ? 'active' : ''}"></span>`).join('')}</span>`
+    : '';
+
+  return `
+    <button
+      type="button"
+      class="metro-tile ${sizeCls} metro-tone-${tone}"
+      id="${esc(id)}"
+      data-home-action="${esc(action)}"
+      style="--tile-idx:${idx};"
+      ${isLive ? `data-live-faces="${faces.length}" data-face-index="0" data-live-dir="${esc(dir)}"` : ''}
+    >
+      <div class="live-tile-viewport">
+        ${faces.map((faceHtml, i) => `
+          <div class="live-tile-face ${i === 0 ? 'is-active' : ''}">
+            ${faceHtml}
+          </div>
+        `).join('')}
+      </div>
+      ${(isLive || footerHint) ? `
+        <div class="metro-tile-footer">
+          <span class="metro-live-hint">${esc(footerHint)}</span>
+          ${dotsHtml}
+        </div>` : ''}
+    </button>
+  `;
+}
+
+function getFilteredHomeSubjects() {
+  return state.subjects.filter(s => {
+    if (state.subjectFilterMode === 'top5') return ['internal', 'pediatrics', 'surgery', 'obgyn', 'infectious'].includes(s.id);
+    if (state.subjectFilterMode === 'c54') return s.cycle54New;
+    return true;
+  });
+}
+
+function renderHomeSubjectsHtml() {
+  return getFilteredHomeSubjects().map((s, idx) => {
+    const pct = s.availableQuestions ? Math.round((s.solvedQuestions / s.availableQuestions) * 100) : 0;
+    const tone = getSubjectToneSafe(s.id);
+    return `
+      <div class="subject-tile" data-subject-open="${s.id}" style="--subj-idx:${idx};">
+        <div class="subject-tile-top">
+          <div class="subject-icon tone-${tone}">
+            ${renderSubjectIconSafe(s.id, { size: 21 })}
+          </div>
+          <span class="subject-weight tabular-nums">${faNum(s.availableQuestions)} تست</span>
+        </div>
+        <div class="subject-name">${esc(s.name)}</div>
+        <div class="subject-ref">${esc(s.ref)}</div>
+        ${s.cycle54New ? '<div class="subject-c54-note">منبع جدید دوره ۵۴</div>' : ''}
+        <div class="subject-prog-bar">
+          <span class="prog-tone-${tone}" style="width:${Math.max(pct, s.availableQuestions ? 5 : 0)}%;"></span>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+let homeDelegationBound = false;
+function bindHomeDelegation() {
+  if (homeDelegationBound) return;
+  const homeRoot = $('#view-home');
+  if (!homeRoot) return;
+  homeDelegationBound = true;
+
+  homeRoot.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const roleBtn = e.target.closest('[role="button"][data-home-action]');
+    if (!roleBtn) return;
+    e.preventDefault();
+    roleBtn.click();
+  });
+
+  homeRoot.addEventListener('click', (e) => {
+    const sfilterBtn = e.target.closest('[data-sfilter]');
+    if (sfilterBtn) {
+      state.subjectFilterMode = sfilterBtn.dataset.sfilter;
+      $$('[data-sfilter]', homeRoot).forEach(b => b.classList.toggle('active', b === sfilterBtn));
+      const grid = $('#homeSubjectGrid', homeRoot);
+      if (grid) grid.innerHTML = renderHomeSubjectsHtml();
+      return;
+    }
+
+    const subjEl = e.target.closest('[data-subject-open]');
+    if (subjEl) {
+      openSubjectActionSheet(subjEl.dataset.subjectOpen);
+      return;
+    }
+
+    const actionEl = e.target.closest('[data-home-action]');
+    if (!actionEl) return;
+    switch (actionEl.dataset.homeAction) {
+      case 'smart-start':
+        launchQuizFromServer({ mode: 'study', source: 'smart', count: 20, title: 'تمرین هوشمند امروز' });
+        break;
+      case 'random-sample':
+        if (typeof openRandomSampleQuestionSheet === 'function') openRandomSampleQuestionSheet();
+        break;
+      case 'vip':
+        openVipStoreSheet();
+        break;
+      case 'admin':
+        navigate('admin');
+        break;
+      case 'smart-review':
+        navigate('smart-review');
+        break;
+      case 'exam-sim':
+        openNationalExamSheet();
+        break;
+      case 'cycle54':
+        launchQuizFromServer({ mode: 'study', source: 'cycle54', count: 25, title: 'تست‌های تغییرات جدید دوره ۵۴' });
+        break;
+      case 'lessons':
+        navigate('lessons');
+        break;
+      case 'study-assistant':
+        navigate('study-assistant');
+        break;
+      case 'mindmaps':
+        navigate('mindmaps');
+        break;
+      case 'syllabus':
+        navigate('syllabus');
+        break;
+      case 'capsules':
+        navigate('capsules');
+        break;
+      case 'builder':
+        if (typeof openSmartExamBuilderSheet === 'function') openSmartExamBuilderSheet();
+        break;
+      case 'ai-generator':
+        navigate('ai-generator');
+        break;
+      case 'exam-stages':
+        navigate('exam-stages');
+        break;
+      case 'daily-report':
+        navigate('daily-report');
+        break;
+      case 'bookmarks':
+        navigate('bookmarks');
+        break;
+    }
+  });
+}
+
 function renderHome() {
   const m = getMetrics();
   const u = state.user;
   const ringCircumference = 2 * Math.PI * 34;
   const dashOffset = ringCircumference * (1 - Math.min(1, m.estimatedScore600 / 600));
+  const reviewPool = (m.wrongCount || 0) + (m.blankCount || 0) + (m.doubtfulCount || 0);
 
-  const filteredSubjects = state.subjects.filter(s => {
-    if (state.subjectFilterMode === 'top5') return ['internal', 'pediatrics', 'surgery', 'obgyn', 'infectious'].includes(s.id);
-    if (state.subjectFilterMode === 'c54') return s.cycle54New;
-    return true;
-  });
+  const metroTiles = [
+    // ۱) کاشی بزرگ ۲×۲: باکس‌های مرور هوشمند + FSRS
+    buildLiveTileMarkup({
+      id: 'tileMistakes',
+      sizeCls: 'metro-lg',
+      tone: 'rose',
+      idx: 0,
+      action: 'smart-review',
+      dir: 'up',
+      footerHint: 'مرور هوشمند خطاها و شک‌دارها',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-rose">${renderIconSafe('review-boxes', { size: 24 })}</div>
+            <span class="metro-kicker rose tabular-nums">${faNum(m.dueReviewCount)} کارت FSRS</span>
+          </div>
+          <div>
+            <div class="metro-big-stat tabular-nums">${faNum(reviewPool)}</div>
+            <div class="metro-title" style="margin-top:4px;">باکس‌های مرور هوشمند</div>
+            <div class="metro-sub">مرور فوری تست‌های اشتباه، سفید و دشوار با الگوریتم فاصله‌دار</div>
+          </div>
+          <div class="metro-mini-metrics tabular-nums">
+            <div class="metro-mini-cell"><span>اشتباه</span><strong>${faNum(m.wrongCount || 0)}</strong></div>
+            <div class="metro-mini-cell"><span>شک‌دار</span><strong>${faNum(m.doubtfulCount || 0)}</strong></div>
+            <div class="metro-mini-cell"><span>دقت کل</span><strong>${faNum(m.accuracy || 0)}٪</strong></div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-accent">${renderIconSafe('fsrs', { size: 24 })}</div>
+            <span class="metro-kicker accent">کارت زنده امروز</span>
+          </div>
+          <div>
+            <div class="metro-big-stat tabular-nums" style="color:var(--accent);">${faNum(m.dueReviewCount)}</div>
+            <div class="metro-title" style="margin-top:4px;">سوال آماده مرور FSRS</div>
+            <div class="metro-sub">مرور به‌موقع قبل از فراموشی، ماندگاری نکات بالینی را تا ۲ برابر بالا می‌برد.</div>
+          </div>
+          <div class="metro-mini-metrics tabular-nums">
+            <div class="metro-mini-cell"><span>پاسخ کل</span><strong>${faNum(m.totalAnswered || 0)}</strong></div>
+            <div class="metro-mini-cell"><span>صحیح</span><strong>${faNum(m.correctCount || 0)}</strong></div>
+            <div class="metro-mini-cell"><span>نشان</span><strong>${faNum(m.bookmarkedCount || 0)}</strong></div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-emerald">${renderIconSafe('bolt', { size: 24 })}</div>
+            <span class="metro-kicker emerald">هدف دوره ۵۴</span>
+          </div>
+          <div>
+            <div class="metro-big-stat tabular-nums" style="color:var(--emerald-text);">${faNum(m.estimatedScore600)}</div>
+            <div class="metro-title" style="margin-top:4px;">تراز تخمینی از ۶۰۰</div>
+            <div class="metro-sub">با بستن تست‌های باکس اشتباه، جهش تراز در ۲ هفته اخیر سریع‌تر می‌شود.</div>
+          </div>
+          <div class="metro-mini-metrics tabular-nums">
+            <div class="metro-mini-cell"><span>باقی‌مانده</span><strong>${faNum(m.daysLeft)} روز</strong></div>
+            <div class="metro-mini-cell"><span>پیوسته</span><strong>${faNum(u?.streak || 1)}</strong></div>
+            <div class="metro-mini-cell"><span>مرور</span><strong>آماده</strong></div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۲) کاشی عریض ۲×۱: درختواره سرفصل دوره ۵۴
+    buildLiveTileMarkup({
+      id: 'tileSyllabus',
+      sizeCls: 'metro-wide',
+      tone: 'accent',
+      idx: 1,
+      action: 'syllabus',
+      dir: 'side',
+      footerHint: '۱۹ درس قفل‌شده · ۱۱۰ فصل',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-accent">${renderIconSafe('specialties', { size: 22 })}</div>
+            <span class="metro-kicker accent tabular-nums">۴۶۷ مبحث</span>
+          </div>
+          <div>
+            <div class="metro-title">درختواره سرفصل دوره ۵۴</div>
+            <div class="metro-sub">جستجوی آنی کلیدواژه بالینی، پیوندهای افتراقی و امتیاز High-Yield</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-emerald">${renderIconSafe('cycle54', { size: 22 })}</div>
+            <span class="metro-kicker emerald">اولویت ادوار</span>
+          </div>
+          <div>
+            <div class="metro-title">نقشه مباحث پرتکرار ۱۴۰۱–۱۴۰۵</div>
+            <div class="metro-sub">انتقال مستقیم از هر concept_id به تست‌ها و تشخیص‌های افتراقی</div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۳) کاشی عریض ۲×۱: آزمون‌ساز ۳موده
+    buildLiveTileMarkup({
+      id: 'tileSmartBuilder',
+      sizeCls: 'metro-wide',
+      tone: 'violet',
+      idx: 2,
+      action: 'builder',
+      dir: 'up',
+      footerHint: 'شخصی‌سازی کامل',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-violet">${renderIconSafe('builder', { size: 22 })}</div>
+            <span class="metro-kicker violet">۳ مود</span>
+          </div>
+          <div>
+            <div class="metro-title">آزمون‌ساز هوشمند</div>
+            <div class="metro-sub">ساخت آزمون درسمحور، مبحث‌محور و مروری متناسب با سطح فعلی</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-violet">${renderIconSafe('quiz', { size: 22 })}</div>
+            <span class="metro-kicker violet tabular-nums">${faNum(state.bankStats.totalQuestions)} تست</span>
+          </div>
+          <div>
+            <div class="metro-title">انتخاب دقیق فصل و رفرنس</div>
+            <div class="metro-sub">فیلتر منابع ۵۴، سطح سختی و زمان‌بندی استاندارد کشوری</div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۴) کاشی مربعی ۱×۱: کپسول میکرومبحثی
+    buildLiveTileMarkup({
+      id: 'tileCapsules',
+      sizeCls: 'metro-sq',
+      tone: 'emerald',
+      idx: 3,
+      action: 'capsules',
+      dir: 'up',
+      footerHint: 'مرور سریع',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-emerald">${renderIconSafe('capsules', { size: 21 })}</div>
+            <span class="metro-kicker emerald">۱۴ درس</span>
+          </div>
+          <div>
+            <div class="metro-title">کپسول میکرومبحثی</div>
+            <div class="metro-sub">خلاصه ۲ دقیقه‌ای + تست</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-emerald">${renderIconSafe('ddx', { size: 21 })}</div>
+            <span class="metro-kicker emerald">جمع‌بندی</span>
+          </div>
+          <div>
+            <div class="metro-title">جداول کلینیکال</div>
+            <div class="metro-sub">تثبیت سریع قبل از آزمون</div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۵) کاشی مربعی ۱×۱: مدومایند بالینی
+    buildLiveTileMarkup({
+      id: 'tileMindmaps',
+      sizeCls: 'metro-sq',
+      tone: 'accent',
+      idx: 4,
+      action: 'mindmaps',
+      dir: 'up',
+      footerHint: 'الگوریتم بالین',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-accent">${renderIconSafe('mindmaps', { size: 21 })}</div>
+            <span class="metro-kicker accent">مایندمپ</span>
+          </div>
+          <div>
+            <div class="metro-title">مدومایند بالینی</div>
+            <div class="metro-sub">الگوریتم + کوییز فوری</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-accent">${renderIconSafe('bolt', { size: 21 })}</div>
+            <span class="metro-kicker accent">پره‌مایندمپ</span>
+          </div>
+          <div>
+            <div class="metro-title">درخت تصمیم تشخیصی</div>
+            <div class="metro-sub">مرور تصویری رویکرد به بیمار</div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۶) کاشی عریض ۲×۱: شبیه‌ساز کشوری
+    buildLiveTileMarkup({
+      id: 'tileExamSim',
+      sizeCls: 'metro-wide',
+      tone: 'violet',
+      idx: 5,
+      action: 'exam-sim',
+      dir: 'side',
+      footerHint: 'کارنامه + نمره منفی',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-violet">${renderIconSafe('exam-sim', { size: 22 })}</div>
+            <span class="metro-kicker mono-num">+3 / -1</span>
+          </div>
+          <div>
+            <div class="metro-title">شبیه‌ساز کشوری دوره ۵۴</div>
+            <div class="metro-sub">آزمون وزنی ۲۰ تا ۲۰۰ سوالی مطابق بودجه‌بندی ۱۷ درس دستیاری</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-violet">${renderIconSafe('analytics', { size: 22 })}</div>
+            <span class="metro-kicker violet tabular-nums">${faNum(m.estimatedScore600)} / ۶۰۰</span>
+          </div>
+          <div>
+            <div class="metro-title">سنجش تراز واقعی با تایمر</div>
+            <div class="metro-sub">تحلیل دقیق پاسخ‌ها بلافاصله پس از اتمام جلسه آزمون</div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۷) کاشی عریض ۲×۱: درسنامه + DDx
+    buildLiveTileMarkup({
+      id: 'tileLessons',
+      sizeCls: 'metro-wide',
+      tone: 'emerald',
+      idx: 6,
+      action: 'lessons',
+      dir: 'up',
+      footerHint: 'آفلاین + هایلایتر',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-emerald">${renderIconSafe('ddx', { size: 22 })}</div>
+            <span class="metro-kicker emerald tabular-nums">${faNum(state.lessons.length)} مبحث</span>
+          </div>
+          <div>
+            <div class="metro-title">درسنامه + DDx</div>
+            <div class="metro-sub">جداول تشخیص افتراقی، تله طراح و مطالعه آفلاین</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-emerald">${renderIconSafe('lessons', { size: 22 })}</div>
+            <span class="metro-kicker emerald">۴ رنگ هایلایت</span>
+          </div>
+          <div>
+            <div class="metro-title">اقدام اول و درمان انتخابی</div>
+            <div class="metro-sub">تکست استاندارد کنکوری با نشانه‌گذاری سریع نکات طلایی</div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۸) کاشی مربعی ۱×۱: تغییرات دوره ۵۴
+    buildLiveTileMarkup({
+      id: 'tileCycle54',
+      sizeCls: 'metro-sq',
+      tone: 'amber',
+      idx: 7,
+      action: 'cycle54',
+      dir: 'up',
+      footerHint: 'منابع جدید',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-amber">${renderIconSafe('cycle54', { size: 21 })}</div>
+            <span class="metro-kicker amber tabular-nums">${faNum(state.bankStats.cycle54Questions)} تست</span>
+          </div>
+          <div>
+            <div class="metro-title">تغییرات دوره ۵۴</div>
+            <div class="metro-sub">هریسون ۲۲، لارنس ۷</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-amber">${renderIconSafe('bolt', { size: 21 })}</div>
+            <span class="metro-kicker amber">آپدیت ۱۴۰۶</span>
+          </div>
+          <div>
+            <div class="metro-title">امینوف ۱۱ و سیم‌فروش ۴</div>
+            <div class="metro-sub">تست‌های هدفمند تغییرات</div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۹) کاشی مربعی ۱×۱: سوال‌ساز هوشمند از درسنامه
+    buildLiveTileMarkup({
+      id: 'tileAiGenerator',
+      sizeCls: 'metro-sq',
+      tone: 'emerald',
+      idx: 8,
+      action: 'ai-generator',
+      dir: 'up',
+      footerHint: 'طراحی هوشمند',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-emerald">${renderIconSafe('assistant', { size: 21 })}</div>
+            <span class="metro-kicker emerald">AI کنکوری</span>
+          </div>
+          <div>
+            <div class="metro-title">سوال‌ساز از درسنامه</div>
+            <div class="metro-sub">تولید کیس بالینی جدید</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-emerald">${renderIconSafe('quiz', { size: 21 })}</div>
+            <span class="metro-kicker emerald">استاندارد ۵۴</span>
+          </div>
+          <div>
+            <div class="metro-title">تطبیق با ادوار کشوری</div>
+            <div class="metro-sub">تحلیل ۴ گزینه با رفرنس</div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۱۰) کاشی مربعی ۱×۱: مرور هوشمند FSRS
+    buildLiveTileMarkup({
+      id: 'tileFsrs',
+      sizeCls: 'metro-sq',
+      tone: 'accent',
+      idx: 9,
+      action: 'smart-review',
+      dir: 'up',
+      footerHint: 'تکرار فاصله‌دار',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-accent">${renderIconSafe('fsrs', { size: 21 })}</div>
+            <span class="metro-kicker accent tabular-nums">${faNum(m.dueReviewCount)} کارت</span>
+          </div>
+          <div>
+            <div class="metro-title">مرور FSRS</div>
+            <div class="metro-sub">برنامه مرور امروز شما</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-accent">${renderIconSafe('review-boxes', { size: 21 })}</div>
+            <span class="metro-kicker accent">تثبیت بلندمدت</span>
+          </div>
+          <div>
+            <div class="metro-title">الگوریتم هوشمند حافظه</div>
+            <div class="metro-sub">اولویت بر اساس سختی تست</div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۱۱) کاشی مربعی ۱×۱: آزمون‌های تالیفی ۲۱ / ۱۶ مرحله
+    buildLiveTileMarkup({
+      id: 'tileExamStages',
+      sizeCls: 'metro-sq',
+      tone: 'amber',
+      idx: 10,
+      action: 'exam-stages',
+      dir: 'up',
+      footerHint: 'برنامه مرحله‌ای',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-amber">${renderIconSafe('stages', { size: 21 })}</div>
+            <span class="metro-kicker amber">۲۱ / ۱۶ مرحله</span>
+          </div>
+          <div>
+            <div class="metro-title">آزمون‌های تالیفی</div>
+            <div class="metro-sub">دستیاری و پره‌انترنی</div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۱۲) کاشی عریض ۲×۱: دستیار مطالعه ۲۷بعدی
+    buildLiveTileMarkup({
+      id: 'tileHeatmap',
+      sizeCls: 'metro-wide',
+      tone: 'accent',
+      idx: 11,
+      action: 'study-assistant',
+      dir: 'side',
+      footerHint: 'تحلیل راداری ۲۷ شاخص',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-accent">${renderIconSafe('assistant', { size: 22 })}</div>
+            <span class="metro-kicker accent">۲۷ زمینه</span>
+          </div>
+          <div>
+            <div class="metro-title">دستیار مطالعه شخصی</div>
+            <div class="metro-sub">چارت راداری، جدول ۲۷ شاخص بالینی و نقشه راه ۷روزه</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-accent">${renderIconSafe('analytics', { size: 22 })}</div>
+            <span class="metro-kicker accent tabular-nums">دقت ${faNum(m.accuracy || 0)}٪</span>
+          </div>
+          <div>
+            <div class="metro-title">رصد نقاط قوت و ضعف دروس</div>
+            <div class="metro-sub">توزیع مطالعه هوشمند بر اساس ضرایب واقعی آزمون دستیاری</div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۱۳) کاشی عریض ۲×۱: عملکرد روزانه
+    buildLiveTileMarkup({
+      id: 'tileDailyReport',
+      sizeCls: 'metro-wide',
+      tone: 'amber',
+      idx: 12,
+      action: 'daily-report',
+      dir: 'up',
+      footerHint: 'روند روزانه',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-amber">${renderIconSafe('daily-report', { size: 22 })}</div>
+            <span class="metro-kicker amber tabular-nums">${faNum(u?.streak || 1)} روز استریک</span>
+          </div>
+          <div>
+            <div class="metro-title">عملکرد روزانه</div>
+            <div class="metro-sub">ثبت اتوماتیک ساعت مطالعه و تعداد تست به تفکیک درس</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-amber">${renderIconSafe('streak', { size: 22 })}</div>
+            <span class="metro-kicker amber tabular-nums">${faNum(m.totalAnswered || 0)} پاسخ</span>
+          </div>
+          <div>
+            <div class="metro-title">آمار پیوستگی مطالعه</div>
+            <div class="metro-sub">پایش عملکرد هفتگی و مقایسه با میانگین رقبای دوره ۵۴</div>
+          </div>
+        `
+      ]
+    }),
+
+    // ۱۴) کاشی عریض ۲×۱: بوکمارک و یادداشت
+    buildLiveTileMarkup({
+      id: 'tileBookmarks',
+      sizeCls: 'metro-wide',
+      tone: 'rose',
+      idx: 13,
+      action: 'bookmarks',
+      dir: 'up',
+      footerHint: 'مرور نشان‌شده‌ها',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-rose">${renderIconSafe('bookmarks', { size: 22 })}</div>
+            <span class="metro-kicker rose tabular-nums">${faNum(m.bookmarkedCount || 0)} نشان</span>
+          </div>
+          <div>
+            <div class="metro-title">بوکمارک و یادداشت</div>
+            <div class="metro-sub">تفکیک مبحثی هوشمند همراه با یادداشت و رمزگذاری شخصی</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-rose">${renderIconSafe('lessons', { size: 22 })}</div>
+            <span class="metro-kicker rose">آرشیو شخصی</span>
+          </div>
+          <div>
+            <div class="metro-title">نکات طلایی و هایلایت‌ها</div>
+            <div class="metro-sub">دسترسی سریع به تمام یادداشت‌های بالینی در هنگام مطالعه</div>
+          </div>
+        `
+      ]
+    })
+  ];
 
   $('#view-home').innerHTML = `
-    <div class="hero-editorial">
+    <div class="hero-editorial fluent-hero-panel">
       <div class="hero-editorial-body">
         <div>
           <div class="hero-meta-strip tabular-nums">
@@ -608,7 +1391,7 @@ function renderHome() {
               <h1 class="hero-heading">${u ? `دکتر ${esc(u.name)}، جلسه مطالعه امروز آماده است` : 'دستیار هوشمند آزمون دستیاری دوره ۵۴'}</h1>
               <p class="hero-desc">${m.totalAnswered
                 ? `دقت کل شما ${faNum(m.accuracy)}٪ در ${faNum(m.totalAnswered)} تست پاسخ‌داده‌شده است. با مرور هوشمند FSRS نقاط ضعف را تثبیت کنید.`
-                : 'مطالعه عمیق منابع دوره ۵۴ همراه با پاسخنامه تشریحی رفرنس‌دار، هایلایت چهاررنگ، کپسول‌های میکرومبحثی و تحلیل ۲۷بعدی.'}</p>
+                : 'مطالعه عمیق منابع دوره ۵۴ همراه با پاسخنامه تشریحی رفرنس‌دار، هایلایت چهاررنگ، کپسول‌های میکرومبحثی و کاشی‌های زنده مترو.'}</p>
             </div>
             <div class="score-ring-wrap" title="تراز تخمینی از ۶۰۰">
               <svg class="score-ring-svg" viewBox="0 0 80 80">
@@ -630,11 +1413,11 @@ function renderHome() {
         </div>
 
         <div class="hero-actions">
-          <button class="btn btn-primary" id="heroStartSmartBtn">
+          <button type="button" class="btn btn-primary" id="heroStartSmartBtn" data-home-action="smart-start">
             ${renderIconSafe('bolt', { size: 19 })}
             شروع ۲۰ تست هوشمند
           </button>
-          <button class="btn btn-ghost" id="heroRandomSampleBtn">
+          <button type="button" class="btn btn-ghost" id="heroRandomSampleBtn" data-home-action="random-sample">
             ${renderIconSafe('shuffle', { size: 19 })}
             نمونه رندوم رایگان
           </button>
@@ -648,171 +1431,41 @@ function renderHome() {
     </div>
 
     ${u?.isAdmin ? `
-    <div class="tile tile-wide tile-holo" style="margin-bottom:14px;" id="homeAdminTile">
+    <div class="metro-tile metro-full metro-tone-emerald" role="button" tabindex="0" style="margin-bottom:14px;" id="homeAdminTile" data-home-action="admin">
       <div class="tile-row-flex">
         <div style="display:flex;align-items:center;gap:12px;">
-          <div class="tile-icon-box tone-emerald" style="margin:0;">
+          <div class="metro-icon-badge tone-emerald" style="margin:0;">
             ${renderIconSafe('admin', { size: 22 })}
           </div>
           <div>
-            <div class="tile-title" style="color:var(--emerald-text);">پنل فرماندهی مدیریت (ادمین)</div>
-            <div class="tile-sub">ایمپورت ۵۰۰۰+ تست (CSV/JSON)، ویرایش، درسنامه و مدیریت کاربران</div>
+            <div class="metro-title" style="color:var(--emerald-text);">پنل فرماندهی مدیریت (ادمین)</div>
+            <div class="metro-sub">ایمپورت ۵۰۰۰+ تست، برچسب‌گذاری چنددوره سرفصل، تولید درسنامه AI و مدیریت کاربران</div>
           </div>
         </div>
         <span class="material-symbols-rounded tile-chevron" style="color:var(--emerald-text);">chevron_left</span>
       </div>
     </div>` : ''}
 
-    <div class="section-head" style="margin-top:8px;">
-      <h2>${renderIconSafe('cycle54', { size: 20 })}ابزارهای هوشمند مطالعه و آزمون</h2>
-      <button type="button" class="section-link" id="homeRandomSampleBtn">تست با هایلایت رنگی</button>
+    <div class="section-head" style="margin-top:6px;">
+      <h2>${renderIconSafe('home', { size: 20 })}میز کار زنده مترو · ابزارهای مطالعه و آزمون</h2>
+      <button type="button" class="section-link" id="homeRandomSampleBtn" data-home-action="random-sample">تست با هایلایت رنگی</button>
     </div>
 
-    <div class="bento-grid" style="margin-bottom:14px;">
-      <div class="tile" id="tileSyllabus">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-accent">${renderIconSafe('specialties', { size: 23 })}</div>
-          <span class="tile-kicker accent">۴۶۷ مبحث</span>
-        </div>
-        <div class="tile-title">درختواره سرفصل دوره ۵۴</div>
-        <div class="tile-sub">۱۹ درس، ۱۱۰ فصل، جستجوی آنی کلیدواژه، پیوندهای افتراقی و اولویت High-Yield</div>
-      </div>
-
-      <div class="tile" id="tileCapsules">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-emerald">${renderIconSafe('capsules', { size: 23 })}</div>
-          <span class="tile-kicker emerald">۱۴ درس</span>
-        </div>
-        <div class="tile-title">کپسول میکرومبحثی</div>
-        <div class="tile-sub">خلاصه سریع ۲ تا ۳ دقیقه‌ای، جدول جمع‌بندی و تست منتخب</div>
-      </div>
-
-      <div class="tile" id="tileMindmaps">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-accent">${renderIconSafe('mindmaps', { size: 23 })}</div>
-          <span class="tile-kicker accent">پره‌مایندمپ</span>
-        </div>
-        <div class="tile-title">مدومایند بالینی</div>
-        <div class="tile-sub">مایندمپ‌های الگوریتم بالین همراه با کوییز تثبیت فوری</div>
-      </div>
-
-      <div class="tile" id="tileSmartBuilder">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-violet">${renderIconSafe('builder', { size: 23 })}</div>
-          <span class="tile-kicker">۳ مود</span>
-        </div>
-        <div class="tile-title">آزمون‌ساز هوشمند</div>
-        <div class="tile-sub">درسمحور، مبحث‌محور و مروری کاملاً شخصی‌سازی‌شده</div>
-      </div>
-
-      <div class="tile" id="tileAiGenerator">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-emerald">${renderIconSafe('assistant', { size: 23 })}</div>
-          <span class="tile-kicker emerald">AI کنکوری</span>
-        </div>
-        <div class="tile-title">سوال‌ساز هوشمند از درسنامه</div>
-        <div class="tile-sub">طراحی تست جدید از درسنامه‌ها منطبق بر سوالات کشوری واقعی</div>
-      </div>
-
-      <div class="tile" id="tileExamStages">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-amber">${renderIconSafe('stages', { size: 23 })}</div>
-          <span class="tile-kicker amber">۲۱ / ۱۶ مرحله</span>
-        </div>
-        <div class="tile-title">آزمون‌های تالیفی</div>
-        <div class="tile-sub">برنامه مبحثی دستیاری و پره‌انترنی با کارنامه کشوری</div>
-      </div>
-
-      <div class="tile" id="tileMistakes">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-rose">${renderIconSafe('review-boxes', { size: 23 })}</div>
-          <span class="tile-kicker rose tabular-nums">${faNum(m.wrongCount + (m.blankCount || 0) + m.doubtfulCount)} تست</span>
-        </div>
-        <div class="tile-title">باکس‌های مرور هوشمند</div>
-        <div class="tile-sub">تست‌های اشتباه، سفید (نزده)، دشوار و الگوریتم FSRS</div>
-      </div>
-
-      <div class="tile" id="tileHeatmap">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-accent">${renderIconSafe('assistant', { size: 23 })}</div>
-          <span class="tile-kicker accent">۲۷ زمینه</span>
-        </div>
-        <div class="tile-title">دستیار مطالعه شخصی</div>
-        <div class="tile-sub">چارت راداری، جدول ۲۷ شاخص بالینی و نقشه راه ۷روزه</div>
-      </div>
-
-      <div class="tile" id="tileDailyReport">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-amber">${renderIconSafe('daily-report', { size: 23 })}</div>
-          <span class="tile-kicker">گزارش روزانه</span>
-        </div>
-        <div class="tile-title">عملکرد روزانه</div>
-        <div class="tile-sub">ثبت اتوماتیک ساعت مطالعه و تعداد تست به تفکیک درس</div>
-      </div>
-
-      <div class="tile" id="tileBookmarks">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-rose">${renderIconSafe('bookmarks', { size: 23 })}</div>
-          <span class="tile-kicker tabular-nums">${faNum(m.bookmarkedCount || 0)} نشان</span>
-        </div>
-        <div class="tile-title">بوکمارک و یادداشت</div>
-        <div class="tile-sub">تفکیک مبحثی هوشمند همراه با یادداشت و رمزگذاری</div>
-      </div>
-    </div>
-
-    <div class="section-head">
-      <h2>${renderIconSafe('bolt', { size: 20 })}شبیه‌ساز و منابع دوره ۵۴</h2>
-    </div>
-
-    <div class="bento-grid">
-      <div class="tile" id="tileExamSim">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-violet">${renderIconSafe('exam-sim', { size: 23 })}</div>
-          <span class="tile-kicker mono-num">+3 / -1</span>
-        </div>
-        <div class="tile-title">شبیه‌ساز کشوری</div>
-        <div class="tile-sub">آزمون وزنی ۲۰ تا ۲۰۰ سوالی با تایمر و کارنامه</div>
-      </div>
-
-      <div class="tile" id="tileCycle54">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-amber">${renderIconSafe('cycle54', { size: 23 })}</div>
-          <span class="tile-kicker amber tabular-nums">${faNum(state.bankStats.cycle54Questions)} تست</span>
-        </div>
-        <div class="tile-title">تغییرات دوره ۵۴</div>
-        <div class="tile-sub">هریسون ۲۲، لارنس ۷، امینوف ۱۱ و سیم‌فروش ۴</div>
-      </div>
-
-      <div class="tile" id="tileLessons">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-emerald">${renderIconSafe('ddx', { size: 23 })}</div>
-          <span class="tile-kicker emerald tabular-nums">${faNum(state.lessons.length)} مبحث</span>
-        </div>
-        <div class="tile-title">درسنامه + DDx</div>
-        <div class="tile-sub">جداول تشخیص افتراقی، تله طراح و هایلایتر آفلاین</div>
-      </div>
-
-      <div class="tile" id="tileFsrs">
-        <div class="tile-head-row">
-          <div class="tile-icon-box tone-accent">${renderIconSafe('fsrs', { size: 23 })}</div>
-          <span class="tile-kicker accent tabular-nums">${faNum(m.dueReviewCount)} کارت</span>
-        </div>
-        <div class="tile-title">مرور هوشمند FSRS</div>
-        <div class="tile-sub">تثبیت تست‌های غلط و شک‌دار با الگوریتم فاصله‌دار</div>
-      </div>
+    <div class="metro-grid">
+      ${metroTiles.join('')}
     </div>
 
     ${!u?.isVip ? `
-    <div class="tile tile-wide tile-holo" style="margin-top:14px;" id="homeVipBanner">
+    <div class="metro-tile metro-full metro-tone-amber" role="button" tabindex="0" style="margin-bottom:16px;" id="homeVipBanner" data-home-action="vip">
       <div class="tile-row-flex">
         <div style="display:flex;align-items:center;gap:12px;">
-          <div class="tile-icon-box tone-amber" style="margin:0;">${renderIconSafe('crown', { size: 22 })}</div>
+          <div class="metro-icon-badge tone-amber" style="margin:0;">${renderIconSafe('crown', { size: 22 })}</div>
           <div>
-            <div class="tile-title" style="color:var(--accent);">پکیج جامع VIP دوره ۵۴</div>
-            <div class="tile-sub">دسترسی نامحدود به پاسخ‌های تشریحی رفرنس‌دار، درسنامه‌های ویژه و آزمون‌های مرحله‌ای</div>
+            <div class="metro-title" style="color:var(--accent);">پکیج جامع VIP دوره ۵۴</div>
+            <div class="metro-sub">دسترسی نامحدود به پاسخ‌های تشریحی رفرنس‌دار، درسنامه‌های ویژه و آزمون‌های مرحله‌ای</div>
           </div>
         </div>
-        <button class="btn btn-primary" style="padding:8px 14px;min-height:40px;font-size:0.78rem;">مشاهده پلن‌ها</button>
+        <span class="btn btn-primary" style="padding:8px 14px;min-height:40px;font-size:0.78rem;flex-shrink:0;">مشاهده پلن‌ها</span>
       </div>
     </div>` : ''}
 
@@ -822,59 +1475,18 @@ function renderHome() {
     </div>
 
     <div class="chip-scroll">
-      <button class="filter-chip ${state.subjectFilterMode === 'all' ? 'active' : ''}" data-sfilter="all">همه ۱۷ درس</button>
-      <button class="filter-chip ${state.subjectFilterMode === 'top5' ? 'active' : ''}" data-sfilter="top5">۵ درس پرضریب (۶۱.۵٪)</button>
-      <button class="filter-chip ${state.subjectFilterMode === 'c54' ? 'active' : ''}" data-sfilter="c54">تغییرات جدید ۵۴</button>
+      <button type="button" class="filter-chip ${state.subjectFilterMode === 'all' ? 'active' : ''}" data-sfilter="all">همه ۱۷ درس</button>
+      <button type="button" class="filter-chip ${state.subjectFilterMode === 'top5' ? 'active' : ''}" data-sfilter="top5">۵ درس پرضریب (۶۱.۵٪)</button>
+      <button type="button" class="filter-chip ${state.subjectFilterMode === 'c54' ? 'active' : ''}" data-sfilter="c54">تغییرات جدید ۵۴</button>
     </div>
 
-    <div class="subject-grid">
-      ${filteredSubjects.map(s => {
-        const pct = s.availableQuestions ? Math.round((s.solvedQuestions / s.availableQuestions) * 100) : 0;
-        const tone = getSubjectToneSafe(s.id);
-        return `
-          <div class="subject-tile" data-subject-open="${s.id}">
-            <div class="subject-tile-top">
-              <div class="subject-icon tone-${tone}">
-                ${renderSubjectIconSafe(s.id, { size: 21 })}
-              </div>
-              <span class="subject-weight tabular-nums">${faNum(s.availableQuestions)} تست</span>
-            </div>
-            <div class="subject-name">${esc(s.name)}</div>
-            <div class="subject-ref">${esc(s.ref)}</div>
-            ${s.cycle54New ? '<div class="subject-c54-note">منبع جدید دوره ۵۴</div>' : ''}
-            <div class="subject-prog-bar">
-              <span class="prog-tone-${tone}" style="width:${Math.max(pct, s.availableQuestions ? 5 : 0)}%;"></span>
-            </div>
-          </div>
-        `;
-      }).join('')}
+    <div class="subject-grid" id="homeSubjectGrid">
+      ${renderHomeSubjectsHtml()}
     </div>
   `;
 
-  $('#heroStartSmartBtn')?.addEventListener('click', () => launchQuizFromServer({ mode: 'study', source: 'smart', count: 20, title: 'تمرین هوشمند امروز' }));
-  $('#heroRandomSampleBtn')?.addEventListener('click', () => { if (typeof openRandomSampleQuestionSheet === 'function') openRandomSampleQuestionSheet(); });
-  $('#homeVipBanner')?.addEventListener('click', openVipStoreSheet);
-  $('#homeAdminTile')?.addEventListener('click', () => navigate('admin'));
-  $('#tileFsrs')?.addEventListener('click', () => navigate('smart-review'));
-  $('#tileExamSim')?.addEventListener('click', openNationalExamSheet);
-  $('#tileCycle54')?.addEventListener('click', () => launchQuizFromServer({ mode: 'study', source: 'cycle54', count: 25, title: 'تست‌های تغییرات جدید دوره ۵۴' }));
-  $('#tileLessons')?.addEventListener('click', () => navigate('lessons'));
-  $('#tileMistakes')?.addEventListener('click', () => navigate('smart-review'));
-  $('#tileHeatmap')?.addEventListener('click', () => navigate('study-assistant'));
-  $('#homeRandomSampleBtn')?.addEventListener('click', () => { if (typeof openRandomSampleQuestionSheet === 'function') openRandomSampleQuestionSheet(); });
-  $('#tileMindmaps')?.addEventListener('click', () => navigate('mindmaps'));
-  $('#tileSyllabus')?.addEventListener('click', () => navigate('syllabus'));
-  $('#tileCapsules')?.addEventListener('click', () => navigate('capsules'));
-  $('#tileSmartBuilder')?.addEventListener('click', () => { if (typeof openSmartExamBuilderSheet === 'function') openSmartExamBuilderSheet(); });
-  $('#tileAiGenerator')?.addEventListener('click', () => navigate('ai-generator'));
-  $('#tileExamStages')?.addEventListener('click', () => navigate('exam-stages'));
-  $('#tileDailyReport')?.addEventListener('click', () => navigate('daily-report'));
-  $('#tileBookmarks')?.addEventListener('click', () => navigate('bookmarks'));
-  $$('[data-sfilter]').forEach(btn => btn.addEventListener('click', () => {
-    state.subjectFilterMode = btn.dataset.sfilter;
-    renderHome();
-  }));
-  $$('[data-subject-open]').forEach(el => el.addEventListener('click', () => openSubjectActionSheet(el.dataset.subjectOpen)));
+  bindHomeDelegation();
+  LiveTileEngine.sync();
 }
 
 function openNationalExamSheet() {
@@ -1902,11 +2514,111 @@ function renderAnalytics() {
   $('#anOpenBookmarks')?.addEventListener('click', () => navigate('bookmarks'));
 }
 
-// ================= ویو ۷: پروفایل =================
+// ================= ویو ۷: پروفایل و تنظیمات ظاهر و پویانمایی =================
+function renderAppearanceSettingsCard() {
+  const sz = state.readerFontSize;
+  const activeScale = sz <= 14 ? 'sm' : sz >= 17 ? 'lg' : 'md';
+  return `
+    <div class="settings-card" id="appearanceSettingsCard">
+      <div class="settings-card-head">
+        <div class="settings-card-title">
+          ${renderIconSafe('builder', { size: 20 })}
+          <span>تنظیمات ظاهر، پویانمایی و تجربه مطالعه</span>
+        </div>
+        <span class="motion-status-text ${state.motionEnabled ? '' : 'is-off'}" data-motion-status="1">
+          ${state.motionEnabled ? 'روشن · پویانمایی و کاشی زنده فعال' : 'خاموش · حالت سریع و ثابت'}
+        </span>
+      </div>
+
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <div class="settings-row-label">پویانمایی‌ها و کاشی‌های زنده مترو</div>
+          <div class="settings-row-desc">فعال یا غیرفعال‌سازی چرخش لایو تایل‌های منوی خانه، موج لمس و جلوه‌های حرکتی کل برنامه</div>
+        </div>
+        <button
+          type="button"
+          class="motion-switch"
+          id="profMotionToggleBtn"
+          role="switch"
+          aria-checked="${state.motionEnabled ? 'true' : 'false'}"
+          aria-label="تغییر وضعیت پویانمایی‌ها و کاشی‌های زنده"
+          data-motion-toggle="1"
+        >
+          <span class="motion-switch-thumb"></span>
+        </button>
+      </div>
+
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <div class="settings-row-label">حالت نمایش و نور صفحه</div>
+          <div class="settings-row-desc">انتخاب تم روشن کلینیکال، کاغذی بدون نور آبی یا شبانه کشیک</div>
+        </div>
+        <div class="theme-seg-control" style="min-width:210px;" role="radiogroup" aria-label="تم نمایش">
+          <button type="button" class="theme-seg-btn ${state.theme === 'light' ? 'active' : ''}" data-set-theme="light">روشن</button>
+          <button type="button" class="theme-seg-btn ${state.theme === 'paper' ? 'active' : ''}" data-set-theme="paper">کاغذی</button>
+          <button type="button" class="theme-seg-btn ${state.theme === 'dark' ? 'active' : ''}" data-set-theme="dark">شبانه</button>
+        </div>
+      </div>
+
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <div class="settings-row-label">اندازه متن درسنامه و تست</div>
+          <div class="settings-row-desc">تنظیم مقیاس فونت پاسخنامه تشریحی و متن سوالات</div>
+        </div>
+        <div class="font-scale-seg" role="group" aria-label="اندازه فونت">
+          <button type="button" class="font-scale-btn ${activeScale === 'sm' ? 'active' : ''}" data-prof-font="14">A-</button>
+          <button type="button" class="font-scale-btn ${activeScale === 'md' ? 'active' : ''}" data-prof-font="15.5">A</button>
+          <button type="button" class="font-scale-btn ${activeScale === 'lg' ? 'active' : ''}" data-prof-font="18">A+</button>
+        </div>
+      </div>
+
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <div class="settings-row-label">بروزرسانی کش آفلاین (PWA)</div>
+          <div class="settings-row-desc">پاک‌سازی درسنامه‌های ذخیره‌شده محلی و دریافت آخرین نسخه سرویس‌ورکر</div>
+        </div>
+        <button type="button" class="util-btn" id="profRefreshCacheBtn">
+          ${renderIconSafe('download', { size: 17 })}
+          <span>تازه‌سازی کش</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function bindAppearanceSettingsCard(rootEl) {
+  if (!rootEl) return;
+  $('#profMotionToggleBtn', rootEl)?.addEventListener('click', () => {
+    applyMotionSetting(!state.motionEnabled);
+  });
+  $$('[data-set-theme]', rootEl).forEach(btn => {
+    btn.addEventListener('click', () => {
+      applyTheme(btn.dataset.setTheme);
+      showToast(THEME_META[state.theme].toast);
+    });
+  });
+  $$('[data-prof-font]', rootEl).forEach(btn => {
+    btn.addEventListener('click', () => {
+      applyReadingFontSize(Number(btn.dataset.profFont));
+      $$('[data-prof-font]', rootEl).forEach(b => b.classList.toggle('active', b === btn));
+      showToast('اندازه متن مطالعه ذخیره شد.', 'success');
+    });
+  });
+  $('#profRefreshCacheBtn', rootEl)?.addEventListener('click', async () => {
+    await idbHelper.clearAll();
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration().catch(() => null);
+      if (reg) await reg.update().catch(() => {});
+    }
+    showToast('کش آفلاین درسنامه‌ها تازه‌سازی شد.', 'success');
+  });
+}
+
 function renderProfile() {
   const u = state.user;
+  const view = $('#view-profile');
   if (!u) {
-    $('#view-profile').innerHTML = `
+    view.innerHTML = `
       <div class="tile tile-wide hero-tile" style="text-align:center;padding:24px 18px;margin-bottom:14px;">
         <div class="brand-avatar" style="margin:0 auto 12px;width:58px;height:58px;border-radius:18px;">
           ${renderIconSafe('profile', { size: 30 })}
@@ -1914,10 +2626,13 @@ function renderProfile() {
         <div style="font-size:1.1rem;font-weight:900;margin-bottom:6px;color:var(--text-primary);">ورود به حساب رزیدنت‌پرو ۵۴</div>
         <div style="font-size:0.8rem;color:var(--text-secondary);margin-bottom:16px;">برای ذخیره ابری پیشرفت FSRS، خرید اشتراک VIP یا باز کردن پنل مدیریت وارد شوید.</div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:9px;max-width:360px;margin:0 auto;">
-          <button class="btn btn-primary" id="profOpenLoginBtn">ورود به حساب</button>
-          <button class="btn btn-emerald" id="profOpenRegBtn">ثبت‌نام سریع</button>
+          <button type="button" class="btn btn-primary" id="profOpenLoginBtn">ورود به حساب</button>
+          <button type="button" class="btn btn-emerald" id="profOpenRegBtn">ثبت‌نام سریع</button>
         </div>
       </div>
+
+      ${renderAppearanceSettingsCard()}
+
       <div class="tile tile-wide" id="profVipPreview">
         <div class="tile-row-flex">
           <div style="display:flex;align-items:center;gap:12px;">
@@ -1934,10 +2649,11 @@ function renderProfile() {
     $('#profOpenLoginBtn').addEventListener('click', () => openAuthSheet('login'));
     $('#profOpenRegBtn').addEventListener('click', () => openAuthSheet('register'));
     $('#profVipPreview').addEventListener('click', openVipStoreSheet);
+    bindAppearanceSettingsCard(view);
     return;
   }
 
-  $('#view-profile').innerHTML = `
+  view.innerHTML = `
     <div class="tile tile-wide hero-tile" style="margin-bottom:12px;">
       <div class="tile-row-flex">
         <div style="display:flex;align-items:center;gap:12px;">
@@ -1957,6 +2673,8 @@ function renderProfile() {
         </div>
       </div>
     </div>
+
+    ${renderAppearanceSettingsCard()}
 
     <div style="display:grid;gap:10px;">
       ${u.isAdmin ? `
@@ -1998,13 +2716,14 @@ function renderProfile() {
         </div>
       </div>
 
-      <button class="btn btn-danger btn-full" id="profLogoutBtn">
+      <button type="button" class="btn btn-danger btn-full" id="profLogoutBtn">
         <span class="material-symbols-rounded">logout</span>
         خروج از حساب کاربری
       </button>
     </div>
   `;
 
+  bindAppearanceSettingsCard(view);
   $('#profOpenAdminHub')?.addEventListener('click', () => navigate('admin'));
   $('#profUnlockAdminCodeBtn')?.addEventListener('click', openAdminUnlockSheet);
   $('#profVipStoreBtn')?.addEventListener('click', openVipStoreSheet);
@@ -3895,6 +4614,7 @@ $('#installPwaBtn').addEventListener('click', async () => {
 async function init() {
   if (typeof hydrateMedicalIcons === 'function') hydrateMedicalIcons();
   applyTheme(state.theme);
+  applyMotionSetting(state.motionEnabled, { silent: true, persist: false });
   await bootstrapApp();
 
   const params = new URLSearchParams(window.location.search);
@@ -3907,10 +4627,15 @@ async function init() {
     history.replaceState({}, '', '/');
   }
 
-  setTimeout(() => {
-    $('#splashScreen')?.classList.add('fade-out');
-    setTimeout(() => $('#splashScreen')?.remove(), 550);
-  }, 750);
+  const splash = $('#splashScreen');
+  if (splash) {
+    if (!state.motionEnabled) {
+      splash.remove();
+    } else {
+      splash.classList.add('fade-out');
+      setTimeout(() => splash.remove(), 320);
+    }
+  }
 }
 
 if (document.readyState === 'loading') {

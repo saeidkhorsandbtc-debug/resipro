@@ -15,7 +15,23 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600;700&family=Vazirmatn:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,450,1,0" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=4.7" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('resipro_theme_v3');
+        if (t === 'light' || t === 'paper' || t === 'dark') {
+          document.documentElement.setAttribute('data-theme', t);
+        }
+        var m = localStorage.getItem('resipro_motion_v1');
+        var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        var motion = (m === 'on' || m === 'off') ? m : (reduced ? 'off' : 'on');
+        document.documentElement.setAttribute('data-motion', motion);
+      } catch (e) {
+        document.documentElement.setAttribute('data-motion', 'on');
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/styles.css?v=4.8" />
 </head>
 <body>
   <canvas id="confettiCanvas" aria-hidden="true"></canvas>
@@ -66,7 +82,7 @@
         </button>
         <button type="button" class="side-nav-btn" data-side-view="profile">
           <span class="med-ico-slot side-ico-wrap" data-med-icon="profile" data-med-size="20"></span>
-          <span>حساب کاربری</span>
+          <span>حساب کاربری و تنظیمات</span>
         </button>
       </div>
 
@@ -230,10 +246,10 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/icons.js?v=4.7"></script>
-  <script src="/syllabus-engine.js?v=4.7"></script>
-  <script src="/question-importer.js?v=4.7"></script>
-  <script src="/app.js?v=4.7"></script>
-  <script src="/features.js?v=4.7"></script>
+  <script src="/icons.js?v=4.8"></script>
+  <script src="/syllabus-engine.js?v=4.8"></script>
+  <script src="/question-importer.js?v=4.8"></script>
+  <script src="/app.js?v=4.8"></script>
+  <script src="/features.js?v=4.8"></script>
 </body>
 </html>
