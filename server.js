@@ -1,4 +1,7 @@
-require('dotenv').config();
+const path = require('path');
+const crypto = require('crypto');
+require('dotenv').config({ path: path.resolve(__dirname, '.env') });
+
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -6,8 +9,14 @@ const compression = require('compression');
 const rateLimit = require('express-rate-limit');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const path = require('path');
-const crypto = require('crypto');
+
+const {
+  resolveFrontendPaths,
+  resolveListenConfig,
+  resolveJwtSecret,
+  getPaymentConfig,
+  safeSecretEqual
+} = require('./lib/server-runtime');
 
 const { query, withTransaction } = require('./db/pool');
 const { initDatabase, getTehranDateString, getServerSyllabusIndex } = require('./db/schema');
@@ -98,16 +107,29 @@ function resolveRecordTaxonomy(input, { strictExplicit = false } = {}) {
 const app = express();
 app.set('trust proxy', 1);
 
-const PORT = process.env.PORT || 3000;
-const IS_PROD = process.env.NODE_ENV === 'production';
-const JWT_SECRET = process.env.JWT_SECRET || (IS_PROD ? crypto.randomBytes(32).toString('hex') : 'resipro-v2-dev-secret-key');
-const PAYMENT_MODE = (process.env.PAYMENT_MODE || 'sandbox').toLowerCase();
-const DEMO_MODE = process.env.ENABLE_DEMO_ACCOUNTS === 'true' || !IS_PROD;
-const ADMIN_MASTER_CODE = (process.env.ADMIN_MASTER_CODE || (IS_PROD ? '' : 'RESIPRO-ADMIN-54')).trim();
-const ADMIN_PHONES = (process.env.ADMIN_PHONES || '09120000000')
-  .split(',')
-  .map(s => normalizePhone(s))
-  .filter(Boolean);
+const FRONTEND_PATHS = resolveFrontendPaths(__dirname);
+const { secret: JWT_SECRET, ephemeral: JWT_SECRET_EPHEMERAL } = resolveJwtSecret(process.env);
+if (JWT_SECRET_EPHEMERAL) {
+  console.warn('⚠️ JWT_SECRET is not set in environment; using an ephemeral signing key for this process.');
+}
+
+function getAdminMasterCode() {
+  return String(process.env.ADMIN_MASTER_CODE || '').trim();
+}
+
+function getAdminPhones() {
+  return String(process.env.ADMIN_PHONES || '')
+    .split(',')
+    .map(s => normalizePhone(s))
+    .filter(Boolean);
+}
+
+function isDemoModeEnabled() {
+  return (
+    String(process.env.ENABLE_DEMO_ACCOUNTS || '').trim().toLowerCase() === 'true' &&
+    Boolean(String(process.env.DEMO_USER_PASSWORD || '').trim())
+  );
+}
 
 // ================= Helpers =================
 function normalizePhone(phone) {
@@ -312,27 +334,12 @@ app.use(helmet({
   crossOriginEmbedderPolicy: false
 }));
 app.use(compression());
-app.use(cors());
+const allowedCorsOrigins = String(process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map(o => o.trim())
+  .filter(Boolean);
+app.use(cors(allowedCorsOrigins.length > 0 ? { origin: allowedCorsOrigins } : undefined));
 app.use(express.json({ limit: '10mb' }));
-app.use(express.static(path.join(__dirname, 'public'), {
-  maxAge: '1h',
-  setHeaders: (res, filePath) => {
-    if (
-      filePath.endsWith('sw.js') ||
-      filePath.endsWith('.html') ||
-      filePath.endsWith('.js') ||
-      filePath.endsWith('.mjs') ||
-      filePath.endsWith('.css') ||
-      filePath.endsWith('manifest.json')
-    ) {
-      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    }
-  }
-}));
-app.use('/vendor/three', express.static(path.join(__dirname, 'node_modules/three/build'), {
-  maxAge: '7d',
-  immutable: true
-}));
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -415,7 +422,8 @@ function requireAdmin(req, res, next) {
 app.get('/api/health', async (req, res) => {
   try {
     await query('SELECT 1');
-    res.json({ status: 'ok', version: '2.0.0', db: 'connected', paymentMode: PAYMENT_MODE });
+    const payCfg = getPaymentConfig(process.env);
+    res.json({ status: 'ok', version: '2.0.0', db: 'connected', paymentMode: payCfg.mode });
   } catch (err) {
     res.status(503).json({ status: 'error', db: 'disconnected', message: err.message });
   }
@@ -447,11 +455,12 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
         throw err;
       }
 
-      let role = ADMIN_PHONES.includes(phone) ? 'admin' : 'user';
+      let role = getAdminPhones().includes(phone) ? 'admin' : 'user';
       let adminGrantedByCode = false;
 
       if (adminCode) {
-        const isMaster = Boolean(ADMIN_MASTER_CODE && adminCode === ADMIN_MASTER_CODE);
+        const masterCode = getAdminMasterCode();
+        const isMaster = safeSecretEqual(adminCode, masterCode);
         const codeRes = await client.query(
           `UPDATE admin_codes SET used_count = used_count + 1
            WHERE code = $1 AND active = TRUE AND used_count < max_uses
@@ -544,7 +553,8 @@ app.post('/api/auth/unlock-admin', authLimiter, requireAuth, async (req, res) =>
     }
 
     const updatedUser = await withTransaction(async (client) => {
-      const isMaster = Boolean(ADMIN_MASTER_CODE && code === ADMIN_MASTER_CODE);
+      const masterCode = getAdminMasterCode();
+      const isMaster = safeSecretEqual(code, masterCode);
       const codeRes = await client.query(
         `UPDATE admin_codes SET used_count = used_count + 1
          WHERE code = $1 AND active = TRUE AND used_count < max_uses
@@ -670,10 +680,11 @@ app.get('/api/bootstrap', optionalAuth, async (req, res) => {
       linkedQuestionIds: l.linked_question_ids || []
     }));
 
+    const payCfg = getPaymentConfig(process.env);
     res.json({
       meta,
-      paymentMode: PAYMENT_MODE,
-      demoMode: DEMO_MODE,
+      paymentMode: payCfg.mode,
+      demoMode: isDemoModeEnabled(),
       tokenExpired: req.tokenExpired,
       bankStats: {
         totalQuestions: totalQRes.rows[0]?.total || 0,
@@ -2568,21 +2579,26 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
       });
     }
 
+    const payCfg = getPaymentConfig(process.env);
+
     await query(`
       INSERT INTO payments (id, user_id, user_name, user_phone, plan_id, plan_title, days, original_price, discount_percent, coupon_code, amount_toman, gateway, status)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending')
-    `, [orderId, req.user.id, req.user.name, req.user.phone, plan.id, plan.title, plan.days, plan.price, discountPercent, appliedCoupon, finalAmountToman, PAYMENT_MODE]);
+    `, [orderId, req.user.id, req.user.name, req.user.phone, plan.id, plan.title, plan.days, plan.price, discountPercent, appliedCoupon, finalAmountToman, payCfg.mode]);
 
-    const baseUrl = (process.env.BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+    const baseUrl = String(process.env.BASE_URL || `${req.protocol}://${req.get('host')}`).trim().replace(/\/+$/, '');
 
     // درگاه واقعی زیبال (Zibal)
-    if (PAYMENT_MODE === 'zibal' && process.env.ZIBAL_MERCHANT) {
+    if (payCfg.mode === 'zibal') {
+      if (!payCfg.zibalMerchant) {
+        return res.status(503).json({ error: 'درگاه زیبال پیکربندی نشده است (ZIBAL_MERCHANT).' });
+      }
       try {
         const zResp = await fetchWithTimeout('https://gateway.zibal.ir/v1/request', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            merchant: process.env.ZIBAL_MERCHANT,
+            merchant: payCfg.zibalMerchant,
             amount: finalAmountToman * 10,
             callbackUrl: `${baseUrl}/api/payment/callback/zibal?orderId=${orderId}`,
             orderId,
@@ -2605,14 +2621,17 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
       }
     }
 
-    // درگاه واقعی زرین‌پال (Zarinpal v4)
-    if (PAYMENT_MODE === 'zarinpal' && process.env.ZARINPAL_MERCHANT) {
+    // درگاه واقعی زرین‌پال (Zarinpal v4 + پشتیبانی از ZARINPAL_SANDBOX)
+    if (payCfg.mode === 'zarinpal') {
+      if (!payCfg.zarinpalMerchant) {
+        return res.status(503).json({ error: 'درگاه زرین‌پال پیکربندی نشده است (ZARINPAL_MERCHANT).' });
+      }
       try {
-        const zpResp = await fetchWithTimeout('https://api.zarinpal.com/pg/v4/payment/request.json', {
+        const zpResp = await fetchWithTimeout(payCfg.zarinpalRequestUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            merchant_id: process.env.ZARINPAL_MERCHANT,
+            merchant_id: payCfg.zarinpalMerchant,
             amount: finalAmountToman * 10,
             callback_url: `${baseUrl}/api/payment/callback/zarinpal?orderId=${orderId}`,
             description: `خرید ${plan.title} - رزیدنت‌پرو`
@@ -2625,7 +2644,7 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
             mode: 'redirect',
             gateway: 'zarinpal',
             orderId,
-            paymentUrl: `https://www.zarinpal.com/pg/StartPay/${zpData.data.authority}`
+            paymentUrl: `${payCfg.zarinpalStartPayBase}/${zpData.data.authority}`
           });
         }
         return res.status(502).json({ error: 'خطا در اتصال به درگاه زرین‌پال.' });
@@ -2650,7 +2669,8 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
 });
 
 app.post('/api/payment/sandbox-complete', paymentLimiter, requireAuth, async (req, res) => {
-  if (PAYMENT_MODE !== 'sandbox') {
+  const payCfg = getPaymentConfig(process.env);
+  if (payCfg.mode !== 'sandbox') {
     return res.status(403).json({ error: 'درگاه آزمایشی غیرفعال است.' });
   }
   try {
@@ -2713,10 +2733,13 @@ app.get('/api/payment/callback/zibal', async (req, res) => {
       return res.redirect('/?payment=failed');
     }
 
+    const payCfg = getPaymentConfig(process.env);
+    if (!payCfg.zibalMerchant) return res.redirect('/?payment=failed');
+
     const vResp = await fetchWithTimeout('https://gateway.zibal.ir/v1/verify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ merchant: process.env.ZIBAL_MERCHANT, trackId: Number(trackId) })
+      body: JSON.stringify({ merchant: payCfg.zibalMerchant, trackId: Number(trackId) })
     }, 15000);
     const vData = await vResp.json();
 
@@ -2740,7 +2763,7 @@ app.get('/api/payment/callback/zibal', async (req, res) => {
   res.redirect('/?payment=failed');
 });
 
-// Callback زرین‌پال v4 (جدید و کامل در نسخه ۲.۰)
+// Callback زرین‌پال v4 (جدید و کامل در نسخه ۲.۰ + پشتیبانی از ZARINPAL_SANDBOX)
 app.get('/api/payment/callback/zarinpal', async (req, res) => {
   const { orderId, Authority, Status } = req.query;
   if (!orderId || String(Status) !== 'OK' || !Authority) {
@@ -2757,11 +2780,14 @@ app.get('/api/payment/callback/zarinpal', async (req, res) => {
       return res.redirect('/?payment=failed');
     }
 
-    const vResp = await fetchWithTimeout('https://api.zarinpal.com/pg/v4/payment/verify.json', {
+    const payCfg = getPaymentConfig(process.env);
+    if (!payCfg.zarinpalMerchant) return res.redirect('/?payment=failed');
+
+    const vResp = await fetchWithTimeout(payCfg.zarinpalVerifyUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        merchant_id: process.env.ZARINPAL_MERCHANT,
+        merchant_id: payCfg.zarinpalMerchant,
         amount: payment.amount_toman * 10,
         authority: String(Authority)
       })
@@ -4272,22 +4298,94 @@ app.post('/api/admin/taxonomy/auto-tag', requireAdmin, adminBatchLimiter, async 
   }
 });
 
-// Fallback SPA
-app.get('*', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+// ================= Unmatched API 404 Guard (BEFORE Static & SPA Fallback) =================
+app.all(['/api', '/api/*'], (req, res) => {
+  res.status(404).json({ error: 'مسیر API درخواستی یافت نشد.' });
 });
 
-// ================= Boot Server =================
+// ================= Static Frontend Serving (AFTER all /api/* routes) =================
+app.use(express.static(FRONTEND_PATHS.frontendDir, {
+  maxAge: '1h',
+  setHeaders: (res, filePath) => {
+    if (
+      filePath.endsWith('sw.js') ||
+      filePath.endsWith('.html') ||
+      filePath.endsWith('.js') ||
+      filePath.endsWith('.mjs') ||
+      filePath.endsWith('.css') ||
+      filePath.endsWith('manifest.json')
+    ) {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    }
+  }
+}));
+
+app.use('/vendor/three', express.static(FRONTEND_PATHS.threeVendorDir, {
+  maxAge: '7d',
+  immutable: true
+}));
+
+// ================= SPA Fallback Routing =================
+app.get('*', (req, res) => {
+  if (req.path === '/api' || req.path.startsWith('/api/')) {
+    return res.status(404).json({ error: 'مسیر API درخواستی یافت نشد.' });
+  }
+  res.sendFile(FRONTEND_PATHS.indexHtmlPath);
+});
+
+// ================= Boot Server (Phusion Passenger + Standard Node Compatible) =================
+let serverInstance = null;
+let startPromise = null;
+
 async function start() {
-  try {
+  if (serverInstance) return serverInstance;
+  if (startPromise) return startPromise;
+
+  startPromise = (async () => {
     await initDatabase();
-    app.listen(PORT, '0.0.0.0', () => {
-      console.log(`🚀 ResiPro PWA v2.0 running on http://0.0.0.0:${PORT} (Payment: ${PAYMENT_MODE})`);
+    const listenCfg = resolveListenConfig(process.env);
+    const payCfg = getPaymentConfig(process.env);
+
+    return new Promise((resolve, reject) => {
+      const onListen = () => {
+        const label = listenCfg.isPassenger
+          ? `Phusion Passenger (${listenCfg.target})`
+          : listenCfg.host
+            ? `http://${listenCfg.host}:${listenCfg.target}`
+            : String(listenCfg.target);
+        console.log(`🚀 ResiPro PWA v2.0 running on ${label} (Payment: ${payCfg.mode})`);
+        resolve(serverInstance);
+      };
+
+      try {
+        serverInstance = listenCfg.host
+          ? app.listen(listenCfg.target, listenCfg.host, onListen)
+          : app.listen(listenCfg.target, onListen);
+        serverInstance.once('error', (listenErr) => {
+          startPromise = null;
+          serverInstance = null;
+          reject(listenErr);
+        });
+      } catch (err) {
+        startPromise = null;
+        reject(err);
+      }
     });
+  })();
+
+  try {
+    return await startPromise;
   } catch (err) {
     console.error('❌ Failed to start server (PostgreSQL init failed):', err);
-    process.exit(1);
+    if (require.main === module) {
+      process.exit(1);
+    }
+    throw err;
   }
 }
 
-start();
+if (require.main === module && process.env.SKIP_SERVER_AUTOSTART !== '1') {
+  start();
+}
+
+module.exports = { app, start };

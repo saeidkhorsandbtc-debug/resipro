@@ -1,14 +1,18 @@
 const { Pool } = require('pg');
 
-const connectionString = (process.env.DATABASE_URL || '').trim();
-const useSsl =
-  process.env.PG_SSL === 'true' ||
-  (connectionString && /sslmode=require|neon\.tech|supabase\.co|render\.com/i.test(connectionString));
-
 let pgPool = null;
 let pgliteInstance = null;
 let initPromise = null;
-let mode = connectionString ? 'postgres' : 'pglite';
+let mode = (process.env.DATABASE_URL || '').trim() ? 'postgres' : 'pglite';
+
+function readDbEnvConfig() {
+  const connectionString = String(process.env.DATABASE_URL || '').trim();
+  const useSsl =
+    String(process.env.PG_SSL || '').trim().toLowerCase() === 'true' ||
+    Boolean(connectionString && /sslmode=require|neon\.tech|supabase\.co|render\.com/i.test(connectionString));
+  const maxPool = Math.max(1, Number(process.env.PG_POOL_MAX) || 10);
+  return { connectionString, useSsl, maxPool };
+}
 
 function isMultiStatement(sql, params) {
   if (params && params.length > 0) return false;
@@ -57,11 +61,12 @@ async function ensureBackend() {
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
+    const { connectionString, useSsl, maxPool } = readDbEnvConfig();
     if (connectionString) {
       const candidate = new Pool({
         connectionString,
         ssl: useSsl ? { rejectUnauthorized: false } : false,
-        max: Number(process.env.PG_POOL_MAX) || 10,
+        max: maxPool,
         idleTimeoutMillis: 30000,
         connectionTimeoutMillis: 8000
       });

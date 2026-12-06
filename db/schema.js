@@ -16,7 +16,7 @@ const {
   autoTagRecordClosedSet
 } = require('../public/syllabus-engine');
 
-const SYLLABUS_FILE_PATH = path.join(__dirname, '..', 'public', 'assets', 'aistudio', 'syllabus_cycle54_58ed0ca4.json');
+const SYLLABUS_FILE_PATH = path.resolve(__dirname, '..', 'public', 'assets', 'aistudio', 'syllabus_cycle54_58ed0ca4.json');
 let _cachedSyllabusIndex = null;
 
 function getServerSyllabusIndex() {
@@ -364,13 +364,13 @@ async function initDatabase() {
       );
     }
 
-    // 6. Seed Default Admin (if no admin exists yet)
+    // 6. Seed Default Admin (only when both ADMIN_PHONES and ADMIN_DEFAULT_PASSWORD are explicitly configured via env)
     const { rows: adminCountRows } = await client.query(`SELECT COUNT(*)::int AS cnt FROM users WHERE role = 'admin'`);
     const today = getTehranDateString();
     if (adminCountRows[0].cnt === 0) {
-      const adminPhone = (process.env.ADMIN_PHONES || '09120000000').split(',')[0].trim() || '09120000000';
-      const adminPass = process.env.ADMIN_DEFAULT_PASSWORD || (process.env.NODE_ENV === 'production' ? null : 'admin1234');
-      if (adminPass) {
+      const adminPhone = String(process.env.ADMIN_PHONES || '').split(',')[0].trim();
+      const adminPass = String(process.env.ADMIN_DEFAULT_PASSWORD || '').trim();
+      if (adminPhone && adminPass) {
         const hash = bcrypt.hashSync(adminPass, 10);
         await client.query(
           `INSERT INTO users (id, name, phone, password_hash, role, vip_until, streak, last_active_date, xp)
@@ -379,14 +379,15 @@ async function initDatabase() {
           [adminPhone, hash, today]
         );
       } else {
-        console.warn('⚠️ ADMIN_DEFAULT_PASSWORD در محیط production تنظیم نشده؛ با ثبت‌نام شماره موجود در ADMIN_PHONES یا استفاده از ADMIN_MASTER_CODE ادمین شوید.');
+        console.warn('ℹ️ No initial admin account seeded. Set ADMIN_PHONES + ADMIN_DEFAULT_PASSWORD or ADMIN_MASTER_CODE in environment variables.');
       }
     }
 
-    // 7. Optional Demo User (only when ENABLE_DEMO_ACCOUNTS=true or non-production)
-    const enableDemo = process.env.ENABLE_DEMO_ACCOUNTS === 'true' || process.env.NODE_ENV !== 'production';
-    if (enableDemo) {
-      const demoHash = bcrypt.hashSync('123456', 10);
+    // 7. Optional Demo User (strictly opt-in via ENABLE_DEMO_ACCOUNTS=true and DEMO_USER_PASSWORD)
+    const enableDemo = String(process.env.ENABLE_DEMO_ACCOUNTS || '').trim().toLowerCase() === 'true';
+    const demoPass = String(process.env.DEMO_USER_PASSWORD || '').trim();
+    if (enableDemo && demoPass) {
+      const demoHash = bcrypt.hashSync(demoPass, 10);
       await client.query(
         `INSERT INTO users (id, name, phone, password_hash, role, vip_until, streak, last_active_date, xp)
          VALUES ('u-demo-1', 'دکتر سارا احمدی (تست)', '09121111111', $1, 'user', NULL, 3, $2, 120)
@@ -395,8 +396,8 @@ async function initDatabase() {
       );
     }
 
-    // 8. Master Admin Code (only if ADMIN_MASTER_CODE is explicitly set or dev mode)
-    const masterCode = process.env.ADMIN_MASTER_CODE || (process.env.NODE_ENV !== 'production' ? 'RESIPRO-ADMIN-54' : '');
+    // 8. Master Admin Code (strictly from ADMIN_MASTER_CODE env var; never hardcoded)
+    const masterCode = String(process.env.ADMIN_MASTER_CODE || '').trim();
     if (masterCode) {
       await client.query(
         `INSERT INTO admin_codes (code, label, max_uses, used_count, active)
