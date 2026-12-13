@@ -59,6 +59,11 @@ const {
   aiAutoTagBatchMultiPass,
   generateStructuredLessonForConcept
 } = require('./lib/ai-question-engine');
+const {
+  generateMnemonics,
+  parseSpeechTranscriptToSteps,
+  transcribeAudioToSteps
+} = require('./lib/mnemonic-engine');
 
 function resolveRecordTaxonomy(input, { strictExplicit = false } = {}) {
   const idx = getServerSyllabusIndex();
@@ -355,6 +360,14 @@ const aiLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'تعداد درخواست‌های استاد هوشمند در دقیقه به سقف رسید. کمی صبر کنید.' }
+});
+
+const mnemonicLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 24,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'تعداد درخواست‌های سرواژه‌ساز هوشمند در دقیقه به سقف رسید. لطفاً چند لحظه بعد تلاش کنید.' }
 });
 
 const adminBatchLimiter = rateLimit({
@@ -2043,6 +2056,107 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
     res.json({ reply: text, source: engineInfo.mode === 'manual' ? 'manual-api' : 'gemini', model: engineInfo.model });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message || 'خطا در پردازش سوال بالینی.' });
+  }
+});
+
+// ================= Smart Acronym & Mnemonic Generator (سرواژه‌ساز هوشمند) =================
+app.post('/api/mnemonic', mnemonicLimiter, optionalAuth, async (req, res) => {
+  try {
+    const items = req.body.items ?? req.body.text ?? '';
+    const language = req.body.language === 'en' ? 'en' : 'fa';
+    const style = ['hybrid', 'acronym', 'sentence'].includes(req.body.style) ? req.body.style : 'hybrid';
+    const tone = String(req.body.tone || 'بالینی و فوریت‌ها').trim().slice(0, 80);
+    const customHook = String(req.body.customHook || '').trim().slice(0, 60);
+    const attemptIndex = Math.max(1, Math.min(20, parseInt(req.body.attemptIndex, 10) || 1));
+    const count = Math.max(1, Math.min(4, parseInt(req.body.count, 10) || 3));
+    const generatedHistory = Array.isArray(req.body.generatedHistory)
+      ? req.body.generatedHistory.map((x) => String(x || '').trim()).filter(Boolean).slice(-40)
+      : [];
+
+    const aiConfig = await loadAiConfig();
+    const result = await generateMnemonics({
+      config: aiConfig,
+      items,
+      language,
+      style,
+      tone,
+      customHook,
+      attemptIndex,
+      generatedHistory,
+      count
+    });
+
+    res.json({
+      suggestions: result.suggestions,
+      attemptIndex: result.attemptIndex,
+      strategy: result.strategy,
+      source: result.engineInfo?.mode === 'manual' ? 'manual-api' : 'gemini',
+      model: result.engineInfo?.model || 'gemini'
+    });
+  } catch (err) {
+    res.status(err.status || 500).json({
+      error: err.message || 'خطا در تولید سرواژه هوشمند. لطفاً دوباره تلاش کنید.'
+    });
+  }
+});
+
+app.post('/api/mnemonic/parse-speech', mnemonicLimiter, optionalAuth, async (req, res) => {
+  try {
+    const transcript = String(req.body.transcript || '').trim();
+    const language = req.body.language === 'en' ? 'en' : 'fa';
+    if (transcript.length < 3 || transcript.length > 3000) {
+      return res.status(400).json({ error: 'متن صوتی باید بین ۳ تا ۳۰۰۰ کاراکتر باشد.' });
+    }
+
+    const aiConfig = await loadAiConfig();
+    const result = await parseSpeechTranscriptToSteps({
+      config: aiConfig,
+      transcript,
+      language
+    });
+
+    res.json({
+      steps: result.steps,
+      numberedText: result.numberedText,
+      detectedTopic: result.detectedTopic,
+      source: result.engineInfo?.mode === 'manual' ? 'manual-api' : 'gemini'
+    });
+  } catch (err) {
+    res.status(err.status || 500).json({
+      error: err.message || 'خطا در مرتب‌سازی هوشمند گفتار.'
+    });
+  }
+});
+
+app.post('/api/mnemonic/transcribe-audio', mnemonicLimiter, optionalAuth, async (req, res) => {
+  try {
+    const audioBase64 = String(req.body.audioBase64 || '').trim();
+    const mimeType = String(req.body.mimeType || 'audio/webm').trim();
+    const language = req.body.language === 'en' ? 'en' : 'fa';
+
+    if (!audioBase64) {
+      return res.status(400).json({ error: 'داده صوتی ارسال نشده است.' });
+    }
+
+    const aiConfig = await loadAiConfig();
+    const result = await transcribeAudioToSteps({
+      config: aiConfig,
+      audioBase64,
+      mimeType,
+      language
+    });
+
+    res.json({
+      transcript: result.transcript,
+      steps: result.steps,
+      numberedText: result.numberedText,
+      detectedTopic: result.detectedTopic,
+      source: 'gemini-audio'
+    });
+  } catch (err) {
+    res.status(err.status || 500).json({
+      error: err.message || 'خطا در تبدیل صدا به متن مراحل.'
+    });
   }
 });
 

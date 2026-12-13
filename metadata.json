@@ -1,7 +1,9 @@
 {
   "name": "رزیدنت‌پرو ۵۴",
   "description": "دستیار هوشمند مطالعه بالینی، بانک تست و موتور سوال‌سازی کنکوری آزمون دستیاری پزشکی دوره ۵۴",
-  "requestFramePermissions": [],
+  "requestFramePermissions": [
+    "microphone"
+  ],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]

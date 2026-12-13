@@ -155,6 +155,13 @@
       <circle class="ico-solid ico-pill-spark" cx="18.6" cy="5.4" r="1.15" />
       <circle class="ico-solid ico-pill-spark" cx="5.4" cy="17.8" r="1" />
     `,
+    mnemonic: `
+      <rect class="ico-fill" x="3.4" y="4.2" width="17.2" height="15.6" rx="3.4" />
+      <rect class="ico-stroke" x="3.4" y="4.2" width="17.2" height="15.6" rx="3.4" />
+      <path class="ico-stroke" d="M6.6 15.2l2.4-6.4 2.4 6.4M7.4 13.1h3.2" />
+      <path class="ico-stroke ico-spark-star" d="M15.8 8.2v4.6M13.5 10.5h4.6" />
+      <path class="ico-stroke" d="M13.6 15.4h4.4" />
+    `,
     ddx: `
       <rect class="ico-fill" x="3.5" y="4.2" width="17" height="15.6" rx="2.8" />
       <rect class="ico-stroke" x="3.5" y="4.2" width="17" height="15.6" rx="2.8" />
@@ -383,6 +390,7 @@
     bookmarks: 'ribbon',
     'exam-sim': 'timer',
     cycle54: 'spark',
+    mnemonic: 'spark',
     ddx: 'book',
     fsrs: 'orbit',
     bolt: 'spark',

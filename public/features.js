@@ -350,7 +350,13 @@ function renderPersonalNoteBoxHtml(qId, serverNote = '') {
       <textarea class="note-textarea" id="noteInput-${esc(qId)}" placeholder="رمزگذاری، نکته طلایی یا کلیدواژه شخصی خودت را اینجا بنویس...">${esc(noteVal)}</textarea>
       <div class="note-actions-row">
         <span style="font-size:0.68rem;color:var(--text-muted);">در بخش «بوکمارک‌ها و یادداشت‌های من» همیشه قابل جستجوست</span>
-        <button class="btn btn-primary" type="button" style="padding:7px 13px;font-size:0.74rem;min-height:36px;" id="saveNoteBtn-${esc(qId)}">ذخیره یادداشت</button>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-ghost" type="button" style="padding:6px 11px;font-size:0.72rem;min-height:36px;" id="openMnemonicNoteBtn-${esc(qId)}">
+            <span class="material-symbols-rounded" style="font-size:16px;color:var(--emerald-text);">auto_awesome</span>
+            سرواژه‌ساز
+          </button>
+          <button class="btn btn-primary" type="button" style="padding:7px 13px;font-size:0.74rem;min-height:36px;" id="saveNoteBtn-${esc(qId)}">ذخیره یادداشت</button>
+        </div>
       </div>
     </div>
   `;
@@ -360,7 +366,17 @@ function bindPersonalNoteBox(rootEl, qId, onSaved) {
   const btn = $(`#saveNoteBtn-${CSS.escape(qId)}`, rootEl);
   const input = $(`#noteInput-${CSS.escape(qId)}`, rootEl);
   const badge = $(`#noteSavedBadge-${CSS.escape(qId)}`, rootEl);
+  const mnBtn = $(`#openMnemonicNoteBtn-${CSS.escape(qId)}`, rootEl);
   if (!btn || !input) return;
+
+  mnBtn?.addEventListener('click', () => {
+    if (typeof openMnemonicModal === 'function') {
+      openMnemonicModal({
+        questionId: qId,
+        contextTitle: 'یادداشت سوال فعال'
+      });
+    }
+  });
 
   btn.addEventListener('click', async () => {
     const val = input.value.trim();
@@ -1378,27 +1394,32 @@ async function renderBookmarksView() {
     ? renderSkeletonGrid(4)
     : `<div class="empty-state"><span class="material-symbols-rounded">sync</span><p>در حال دسته‌بندی مبحثی بوکمارک‌ها...</p></div>`;
 
+  const savedMnemonics = window.ResiProMnemonic?.getSaved ? window.ResiProMnemonic.getSaved() : [];
+  const isMnemonicsTab = featureState.bookmarksTab === 'mnemonics';
+
   let items = [];
-  if (state.user) {
-    try {
-      const res = await api(`/api/bookmarks?filter=${featureState.bookmarksTab}`);
-      items = res.items || [];
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  } else {
-    // حالت مهمان
-    const g = state.guestProgress || {};
-    if (featureState.bookmarksTab === 'bookmarks') {
-      items = (g.bookmarks || []).map(id => ({
-        id, subjectId: 'internal', subtopic: 'نشان‌شده در حالت مهمان', year: 'دوره ۵۴',
-        stemPreview: `سوال نشان‌شده (${id})`, personalNote: g.notes?.[id] || '', highlightCount: (g.expHighlights?.[id] || []).length
-      }));
+  if (!isMnemonicsTab) {
+    if (state.user) {
+      try {
+        const res = await api(`/api/bookmarks?filter=${featureState.bookmarksTab}`);
+        items = res.items || [];
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
     } else {
-      items = Object.entries(g.notes || {}).map(([id, note]) => ({
-        id, subjectId: 'internal', subtopic: 'یادداشت مهمان', year: 'دوره ۵۴',
-        stemPreview: `سوال یادداشت‌دار (${id})`, personalNote: note, highlightCount: (g.expHighlights?.[id] || []).length
-      }));
+      // حالت مهمان
+      const g = state.guestProgress || {};
+      if (featureState.bookmarksTab === 'bookmarks') {
+        items = (g.bookmarks || []).map(id => ({
+          id, subjectId: 'internal', subtopic: 'نشان‌شده در حالت مهمان', year: 'دوره ۵۴',
+          stemPreview: `سوال نشان‌شده (${id})`, personalNote: g.notes?.[id] || '', highlightCount: (g.expHighlights?.[id] || []).length
+        }));
+      } else {
+        items = Object.entries(g.notes || {}).map(([id, note]) => ({
+          id, subjectId: 'internal', subtopic: 'یادداشت مهمان', year: 'دوره ۵۴',
+          stemPreview: `سوال یادداشت‌دار (${id})`, personalNote: note, highlightCount: (g.expHighlights?.[id] || []).length
+        }));
+      }
     }
   }
   featureState.bookmarksItems = items;
@@ -1411,6 +1432,15 @@ async function renderBookmarksView() {
         (it.personalNote || '').toLowerCase().includes(qSearch)
       )
     : items;
+
+  const filteredMnemonics = qSearch
+    ? savedMnemonics.filter(m =>
+        (m.code || '').toLowerCase().includes(qSearch) ||
+        (m.meaning || '').toLowerCase().includes(qSearch) ||
+        (m.contextLabel || '').toLowerCase().includes(qSearch) ||
+        (m.mapping || []).some(x => (x.item || '').toLowerCase().includes(qSearch))
+      )
+    : savedMnemonics;
 
   // گروه‌بندی هوشمند بر اساس درس -> مبحث
   const groups = new Map();
@@ -1425,16 +1455,64 @@ async function renderBookmarksView() {
   const groupList = Array.from(groups.values());
 
   el.innerHTML = `
-    <div class="seg-tabs cols-2">
+    <div class="seg-tabs">
       <button type="button" class="seg-tab-btn ${featureState.bookmarksTab === 'bookmarks' ? 'active' : ''}" data-bm-tab="bookmarks">بوکمارک‌های من</button>
       <button type="button" class="seg-tab-btn ${featureState.bookmarksTab === 'notes' ? 'active' : ''}" data-bm-tab="notes">یادداشت‌ها و رمزگذاری‌ها</button>
+      <button type="button" class="seg-tab-btn ${isMnemonicsTab ? 'active' : ''}" data-bm-tab="mnemonics">سرواژه‌های من (${faNum(savedMnemonics.length)})</button>
     </div>
 
     <div class="search-bar-row" style="margin-bottom:12px;">
-      <input id="bmSearchInput" class="form-input" placeholder="جستجو در مبحث، متن سوال یا یادداشت شخصی..." value="${esc(featureState.bookmarksSearch)}" />
+      <input id="bmSearchInput" class="form-input" placeholder="${isMnemonicsTab ? 'جستجو در سرواژه، توضیح یا مراحل بالینی...' : 'جستجو در مبحث، متن سوال یا یادداشت شخصی...'}" value="${esc(featureState.bookmarksSearch)}" />
     </div>
 
-    ${groupList.length ? groupList.map(g => `
+    ${isMnemonicsTab ? `
+      <div style="display:flex;justify-content:flex-end;margin-bottom:12px;">
+        <button type="button" class="btn btn-emerald" id="bmOpenMnemonicBtn" style="min-height:38px;padding:7px 14px;font-size:0.78rem;">
+          <span class="material-symbols-rounded" style="font-size:18px;">auto_awesome</span>
+          ساخت سرواژه جدید
+        </button>
+      </div>
+      ${filteredMnemonics.length ? `
+        <div class="mn-saved-list">
+          ${filteredMnemonics.map(m => `
+            <div class="mn-result-card">
+              <div class="mn-card-top">
+                <div class="mn-card-meta">
+                  <span class="mn-style-label">${m.style === 'sentence' ? 'جمله یادآور' : m.style === 'phrase' ? 'عبارت ترکیبی' : 'سرواژه'}</span>
+                  ${m.contextLabel ? `<span>·</span><span>${esc(m.contextLabel)}</span>` : ''}
+                </div>
+                <button type="button" class="mn-delete-btn" data-bm-del-mn="${esc(m.id)}" aria-label="حذف">
+                  <span class="material-symbols-rounded" style="font-size:17px;">delete_outline</span>
+                </button>
+              </div>
+              <div class="mn-code-showcase selectable-text">${esc(m.code)}</div>
+              <p class="mn-meaning selectable-text">${esc(m.meaning || '')}</p>
+              <div class="mn-mapping-strip">
+                ${(m.mapping || []).map((mp, idx) => `
+                  <div class="mn-map-item">
+                    <span class="mn-map-idx tabular-nums">${faNum(idx + 1)}</span>
+                    <span class="mn-map-token">${esc(mp.token)}</span>
+                    <span class="mn-map-arrow" aria-hidden="true">←</span>
+                    <span class="mn-map-step">${esc(mp.item)}</span>
+                  </div>
+                `).join('')}
+              </div>
+              <div class="mn-card-actions">
+                <button type="button" class="mn-act-btn" data-bm-copy-mn="${esc(m.id)}">
+                  <span class="material-symbols-rounded" style="font-size:16px;">content_copy</span>
+                  <span>کپی متن</span>
+                </button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      ` : `
+        <div class="empty-state">
+          <span class="material-symbols-rounded">auto_awesome</span>
+          <p>هنوز سرواژه یا جمله یادآوری ذخیره نکرده‌اید. روی «ساخت سرواژه جدید» بزنید تا مراحل بالینی را با هوش مصنوعی رمزگذاری کنید.</p>
+        </div>
+      `}
+    ` : groupList.length ? groupList.map(g => `
       <div class="bm-group">
         <div class="bm-group-head">
           <div>
@@ -1449,8 +1527,8 @@ async function renderBookmarksView() {
           <div class="bm-item-row">
             <div style="font-size:0.81rem;line-height:1.65;cursor:pointer;" data-bm-open-q="${esc(it.id)}">${esc(it.stemPreview)}</div>
             ${it.personalNote ? `
-              <div style="margin-top:6px;padding:7px 10px;border-radius:10px;background:var(--accent-soft);font-size:0.74rem;color:var(--accent);line-height:1.6;">
-                📝 ${esc(it.personalNote)}
+              <div style="margin-top:6px;padding:7px 10px;border-radius:10px;background:var(--accent-soft);font-size:0.74rem;color:var(--accent);line-height:1.6;white-space:pre-line;">
+                ${esc(it.personalNote)}
               </div>` : ''}
             <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;font-size:0.7rem;color:var(--text-muted);">
               <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -1480,6 +1558,22 @@ async function renderBookmarksView() {
     featureState.bookmarksSearch = e.target.value;
     renderBookmarksView();
   });
+  $('#bmOpenMnemonicBtn', el)?.addEventListener('click', () => {
+    if (typeof openMnemonicModal === 'function') openMnemonicModal();
+  });
+  $$('[data-bm-del-mn]', el).forEach(btn => btn.addEventListener('click', () => {
+    window.ResiProMnemonic?.removeSaved(btn.dataset.bmDelMn);
+  }));
+  $$('[data-bm-copy-mn]', el).forEach(btn => btn.addEventListener('click', async () => {
+    const found = savedMnemonics.find(x => x.id === btn.dataset.bmCopyMn);
+    if (!found || !window.ResiProMnemonic?.formatText) return;
+    try {
+      await navigator.clipboard.writeText(window.ResiProMnemonic.formatText(found));
+      showToast('متن سرواژه کپی شد.', 'success');
+    } catch {
+      showToast('کپی خودکار انجام نشد.', 'error');
+    }
+  }));
   $$('[data-bm-run-group]', el).forEach(btn => btn.addEventListener('click', () => {
     const grp = groups.get(btn.dataset.bmRunGroup);
     if (!grp) return;

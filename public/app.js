@@ -699,6 +699,14 @@ $('#sidebarBuilderBtn')?.addEventListener('click', () => {
   if (typeof openSmartExamBuilderSheet === 'function') openSmartExamBuilderSheet();
 });
 
+$('#sidebarMnemonicBtn')?.addEventListener('click', () => {
+  if (typeof openMnemonicModal === 'function') openMnemonicModal();
+});
+
+$('#quickMnemonicBtn')?.addEventListener('click', () => {
+  if (typeof openMnemonicModal === 'function') openMnemonicModal();
+});
+
 $('#quickAdminBtn').addEventListener('click', () => navigate('admin'));
 
 // ================= محاسبه آمار کلی (سرور + فال‌بک مهمان) =================
@@ -868,6 +876,9 @@ function bindHomeDelegation() {
         break;
       case 'builder':
         if (typeof openSmartExamBuilderSheet === 'function') openSmartExamBuilderSheet();
+        break;
+      case 'mnemonic':
+        if (typeof openMnemonicModal === 'function') openMnemonicModal();
         break;
       case 'ai-generator':
         navigate('ai-generator');
@@ -1371,6 +1382,39 @@ function renderHome() {
           </div>
         `
       ]
+    }),
+
+    // ۱۵) کاشی عریض ۲×۱: سرواژه‌ساز هوشمند (Acronym & Mnemonic Generator)
+    buildLiveTileMarkup({
+      id: 'tileMnemonic',
+      sizeCls: 'metro-wide',
+      tone: 'emerald',
+      idx: 14,
+      action: 'mnemonic',
+      dir: 'up',
+      footerHint: 'تایپ صوتی + AI',
+      faces: [
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-emerald">${renderIconSafe('mnemonic', { size: 22 })}</div>
+            <span class="metro-kicker emerald">حافظه‌یار هوشمند</span>
+          </div>
+          <div>
+            <div class="metro-title">سرواژه‌ساز هوشمند</div>
+            <div class="metro-sub">تبدیل مراحل بالینی به سرواژه و جمله یادآور فارسی و انگلیسی با تایپ صوتی</div>
+          </div>
+        `,
+        `
+          <div class="metro-head-row">
+            <div class="metro-icon-badge tone-accent">${renderIconSafe('mnemonic', { size: 22 })}</div>
+            <span class="metro-kicker accent">ضدتکرار هوشمند</span>
+          </div>
+          <div>
+            <div class="metro-title">تولید مجدد با ایده‌های تازه</div>
+            <div class="metro-sub">ذخیره مستقیم در یادداشت تست‌ها و خلاصه‌های بالینی نرم‌افزار</div>
+          </div>
+        `
+      ]
     })
   ];
 
@@ -1752,10 +1796,16 @@ function renderLessonReader() {
           سوال از استاد AI
         </button>
       </div>
-      <button class="btn btn-emerald btn-full" id="readerAiGenBtn" style="margin-top:9px;">
-        <span class="material-symbols-rounded">psychology</span>
-        ساخت تست هوشمند کنکوری از همین درسنامه
-      </button>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:9px;">
+        <button class="btn btn-emerald" id="readerAiGenBtn">
+          <span class="material-symbols-rounded">psychology</span>
+          تست هوشمند کنکوری
+        </button>
+        <button class="btn btn-ghost" id="readerMnemonicBtn">
+          <span class="med-ico-slot" data-med-icon="mnemonic" data-med-size="18">${renderIconSafe('mnemonic', { size: 18 })}</span>
+          سرواژه‌ساز از نکات
+        </button>
+      </div>
     </div>
   `;
 
@@ -1788,6 +1838,18 @@ function renderLessonReader() {
   $('#readerAiGenBtn')?.addEventListener('click', () => {
     if (typeof openAiGeneratorForLesson === 'function') openAiGeneratorForLesson(l.id);
     else navigate('ai-generator');
+  });
+  $('#readerMnemonicBtn')?.addEventListener('click', () => {
+    if (typeof openMnemonicModal !== 'function') return;
+    const pearls = Array.isArray(l.pearls) ? l.pearls.slice(0, 6) : [];
+    const prefillText = pearls.length >= 2
+      ? pearls.map((p, idx) => `${faNum(idx + 1)}. ${p}`).join('\n')
+      : '';
+    openMnemonicModal({
+      lessonId: l.id,
+      contextTitle: `خلاصه درسنامه: ${l.title}`,
+      prefillText
+    });
   });
 }
 

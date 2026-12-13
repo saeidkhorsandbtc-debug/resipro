@@ -31,7 +31,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=4.9" />
+  <link rel="stylesheet" href="/styles.css?v=5.2" />
 </head>
 <body>
   <canvas id="confettiCanvas" aria-hidden="true"></canvas>
@@ -104,6 +104,10 @@
           <span class="med-ico-slot side-ico-wrap" data-med-icon="builder" data-med-size="20"></span>
           <span>آزمون‌ساز ۳موده</span>
         </button>
+        <button type="button" class="side-nav-btn" id="sidebarMnemonicBtn">
+          <span class="med-ico-slot side-ico-wrap" data-med-icon="mnemonic" data-med-size="20"></span>
+          <span>سرواژه‌ساز هوشمند</span>
+        </button>
         <button type="button" class="side-nav-btn" data-side-view="ai-generator">
           <span class="med-ico-slot side-ico-wrap" data-med-icon="assistant" data-med-size="20"></span>
           <span>سوال‌ساز هوشمند کنکوری</span>
@@ -163,6 +167,10 @@
         </div>
 
         <div class="top-bar-left">
+          <button id="quickMnemonicBtn" class="util-btn mnemonic-trigger-btn" type="button" title="سرواژه‌ساز هوشمند (تبدیل مراحل به رمز یادآور)">
+            <span class="med-ico-slot" data-med-icon="mnemonic" data-med-size="18"></span>
+            <span class="util-btn-label">سرواژه‌ساز</span>
+          </button>
           <button id="focusModeToggleBtn" class="util-btn hidden" title="حالت مطالعه بدون حواس‌پرتی">
             <span class="med-ico-slot" id="focusModeIcon" data-med-icon="focus" data-med-size="18"></span>
             <span class="util-btn-label">تمرکز</span>
@@ -246,11 +254,12 @@
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="/icons.js?v=4.9"></script>
+  <script src="/icons.js?v=5.0"></script>
   <script src="/syllabus-engine.js?v=4.9"></script>
   <script src="/question-importer.js?v=4.9"></script>
-  <script src="/app.js?v=4.9"></script>
-  <script src="/features.js?v=4.9"></script>
+  <script src="/app.js?v=5.0"></script>
+  <script src="/features.js?v=5.0"></script>
+  <script src="/mnemonic.js?v=5.2"></script>
   <script type="module" src="/medical-3d.mjs?v=4.9"></script>
 </body>
 </html>
