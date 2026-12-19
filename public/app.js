@@ -4629,7 +4629,12 @@ async function bootstrapApp({ silent = false } = {}) {
     updateHeaderAndNav();
     if (!silent) renderCurrentView();
   } catch (err) {
-    if (!silent) showToast('خطا در دریافت اطلاعات: ' + err.message, 'error');
+    if (!silent) {
+      showToast('خطا در دریافت اطلاعات: ' + err.message, 'error');
+      // Still render the shell/views with empty state instead of leaving a
+      // blank app (e.g. offline bootstrap via service worker returns 503).
+      try { renderCurrentView(); } catch {}
+    }
   }
 }
 
