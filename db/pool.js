@@ -79,8 +79,20 @@ async function ensureBackend() {
         mode = 'postgres';
         return;
       } catch (err) {
-        console.warn(`⚠️ External PostgreSQL unavailable (${err.message}). Falling back to embedded PGlite.`);
         await candidate.end().catch(() => {});
+        // A configured-but-unreachable production database must fail loudly.
+        // Silently falling back to in-memory PGlite makes /api/health report
+        // "connected" while every registration/payment vanishes on restart.
+        const isProduction = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+        const allowFallback = String(process.env.ALLOW_PGLITE_FALLBACK || '').trim().toLowerCase() === 'true';
+        if (isProduction && !allowFallback) {
+          throw new Error(
+            `External PostgreSQL (DATABASE_URL) is configured but unreachable: ${err.message}. ` +
+            'Refusing to fall back to ephemeral in-memory PGlite in production ' +
+            '(set ALLOW_PGLITE_FALLBACK=true to override).'
+          );
+        }
+        console.warn(`⚠️ External PostgreSQL unavailable (${err.message}). Falling back to embedded PGlite.`);
       }
     }
 

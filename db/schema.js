@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
 const { withTransaction } = require('./pool');
+const { normalizePhone } = require('../lib/server-runtime');
 const {
   computeStemHash,
   DEFAULT_META,
@@ -368,10 +369,12 @@ async function initDatabase() {
     const { rows: adminCountRows } = await client.query(`SELECT COUNT(*)::int AS cnt FROM users WHERE role = 'admin'`);
     const today = getTehranDateString();
     if (adminCountRows[0].cnt === 0) {
-      const adminPhone = String(process.env.ADMIN_PHONES || '').split(',')[0].trim();
+      // Normalize exactly like login/register (Persian digits, +98, separators)
+      // so a Persian-digit ADMIN_PHONES entry can actually log in.
+      const adminPhone = normalizePhone(String(process.env.ADMIN_PHONES || '').split(',')[0]);
       const adminPass = String(process.env.ADMIN_DEFAULT_PASSWORD || '').trim();
       if (adminPhone && adminPass) {
-        const hash = bcrypt.hashSync(adminPass, 10);
+        const hash = await bcrypt.hash(adminPass, 10);
         await client.query(
           `INSERT INTO users (id, name, phone, password_hash, role, vip_until, streak, last_active_date, xp)
            VALUES ('u-admin-1', 'مدیر سیستم', $1, $2, 'admin', NOW() + INTERVAL '365 days', 1, $3, 0)
@@ -387,7 +390,7 @@ async function initDatabase() {
     const enableDemo = String(process.env.ENABLE_DEMO_ACCOUNTS || '').trim().toLowerCase() === 'true';
     const demoPass = String(process.env.DEMO_USER_PASSWORD || '').trim();
     if (enableDemo && demoPass) {
-      const demoHash = bcrypt.hashSync(demoPass, 10);
+      const demoHash = await bcrypt.hash(demoPass, 10);
       await client.query(
         `INSERT INTO users (id, name, phone, password_hash, role, vip_until, streak, last_active_date, xp)
          VALUES ('u-demo-1', 'دکتر سارا احمدی (تست)', '09121111111', $1, 'user', NULL, 3, $2, 120)
@@ -397,8 +400,20 @@ async function initDatabase() {
     }
 
     // 8. Master Admin Code (strictly from ADMIN_MASTER_CODE env var; never hardcoded)
+    // Rotation-aware: if the env code changed, the old master row is removed so
+    // a rotated-out code stops working (previously ON CONFLICT DO NOTHING kept
+    // the old plaintext code valid forever).
     const masterCode = String(process.env.ADMIN_MASTER_CODE || '').trim();
     if (masterCode) {
+      const MASTER_LABEL = 'کد مستر فعال‌سازی مدیریت';
+      const oldMaster = await client.query(
+        'SELECT code FROM admin_codes WHERE label = $1', [MASTER_LABEL]
+      );
+      for (const row of oldMaster.rows) {
+        if (row.code !== masterCode) {
+          await client.query('DELETE FROM admin_codes WHERE code = $1 AND label = $2', [row.code, MASTER_LABEL]);
+        }
+      }
       await client.query(
         `INSERT INTO admin_codes (code, label, max_uses, used_count, active)
          VALUES ($1, 'کد مستر فعال‌سازی مدیریت', 50, 0, TRUE)

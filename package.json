@@ -9,8 +9,9 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "build": "node --check server.js && node --check db/pool.js && node --check db/schema.js && node --check data/seed.js && node --check data/features-seed.js && node --check lib/analytics-engine.js && node --check lib/ai-question-engine.js && node --check lib/mnemonic-engine.js && node --check public/question-importer.js && node --check public/mnemonic.js",
-    "lint": "node --check server.js && node --check db/pool.js && node --check db/schema.js && node --check data/seed.js && node --check data/features-seed.js && node --check lib/analytics-engine.js && node --check lib/ai-question-engine.js && node --check lib/mnemonic-engine.js && node --check public/question-importer.js && node --check public/icons.js && node --check public/medical-3d.mjs && node --check public/app.js && node --check public/features.js && node --check public/mnemonic.js"
+    "build": "node --check server.js && node --check loader.cjs && node --check db/pool.js && node --check db/schema.js && node --check data/seed.js && node --check data/features-seed.js && node --check lib/analytics-engine.js && node --check lib/ai-question-engine.js && node --check lib/mnemonic-engine.js && node --check lib/server-runtime.js && node --check public/question-importer.js && node --check public/icons.js && node --check public/medical-3d.mjs && node --check public/app.js && node --check public/features.js && node --check public/mnemonic.js && node --check public/syllabus-engine.js && node --check public/sw.js",
+    "lint": "npm run build",
+    "test": "node --test db/pool.test.js lib/analytics-engine.test.js lib/mnemonic-engine.test.js lib/server-runtime.test.js lib/ai-question-engine.test.js public/icons.test.js public/question-importer.test.js public/syllabus-engine.test.js server.regression.test.js"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",

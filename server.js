@@ -15,10 +15,12 @@ const {
   resolveListenConfig,
   resolveJwtSecret,
   getPaymentConfig,
-  safeSecretEqual
+  safeSecretEqual,
+  normalizePhone,
+  parseBoundedInt
 } = require('./lib/server-runtime');
 
-const { query, withTransaction } = require('./db/pool');
+const { query, withTransaction, getDbMode } = require('./db/pool');
 const { initDatabase, getTehranDateString, getServerSyllabusIndex } = require('./db/schema');
 const { computeStemHash } = require('./data/seed');
 const {
@@ -137,16 +139,8 @@ function isDemoModeEnabled() {
 }
 
 // ================= Helpers =================
-function normalizePhone(phone) {
-  if (!phone) return '';
-  const fa = '۰۱۲۳۴۵۶۷۸۹';
-  const ar = '٠١٢٣٤٥٦٧٨٩';
-  return String(phone)
-    .replace(/[۰-۹]/g, d => fa.indexOf(d))
-    .replace(/[٠-٩]/g, d => ar.indexOf(d))
-    .replace(/\s+/g, '')
-    .trim();
-}
+// normalizePhone is imported from lib/server-runtime (canonical implementation,
+// shared with db/schema.js admin seeding so formats always match).
 
 function getTehranYesterdayString() {
   const d = new Date(Date.now() - 86400000);
@@ -184,6 +178,11 @@ function sanitizeUser(user) {
 function signToken(user) {
   return jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '30d' });
 }
+
+// Precomputed dummy hash so login always runs a bcrypt comparison, even when
+// the phone is not registered — otherwise response timing reveals which
+// phone numbers have accounts.
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync(crypto.randomBytes(18).toString('hex'), 10);
 
 function sanitizeImageUrl(url) {
   if (!url) return null;
@@ -343,8 +342,27 @@ const allowedCorsOrigins = String(process.env.CORS_ORIGIN || '')
   .split(',')
   .map(o => o.trim())
   .filter(Boolean);
-app.use(cors(allowedCorsOrigins.length > 0 ? { origin: allowedCorsOrigins } : undefined));
+// Default: same-origin only (PWA is served by this app). The `cors` package
+// default of `*` let any website call the API from a browser; cross-origin
+// deployments must explicitly list origins via CORS_ORIGIN.
+app.use(cors({ origin: allowedCorsOrigins.length > 0 ? allowedCorsOrigins : false }));
 app.use(express.json({ limit: '10mb' }));
+
+// JSON body-parser error handler: malformed JSON / oversized payloads must
+// return the API's JSON error shape, never Express' default HTML error page
+// (which leaks stack traces and absolute server paths to clients).
+app.use((err, req, res, next) => {
+  if (!err) return next();
+  const isParseError = err.type === 'entity.parse.failed' || (err instanceof SyntaxError && 'body' in err);
+  const isTooLarge = err.type === 'entity.too.large' || err.status === 413;
+  if (isParseError) {
+    return res.status(400).json({ error: 'بدنه درخواست JSON معتبر نیست.' });
+  }
+  if (isTooLarge) {
+    return res.status(413).json({ error: 'حجم درخواست بیش از حد مجاز است.' });
+  }
+  return next(err);
+});
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -436,9 +454,16 @@ app.get('/api/health', async (req, res) => {
   try {
     await query('SELECT 1');
     const payCfg = getPaymentConfig(process.env);
-    res.json({ status: 'ok', version: '2.0.0', db: 'connected', paymentMode: payCfg.mode });
+    const dbMode = getDbMode();
+    res.json({
+      status: 'ok',
+      version: '2.0.0',
+      db: dbMode === 'postgres' ? 'connected' : 'embedded',
+      dbMode,
+      paymentMode: payCfg.mode
+    });
   } catch (err) {
-    res.status(503).json({ status: 'error', db: 'disconnected', message: err.message });
+    res.status(503).json({ status: 'error', db: 'disconnected', dbMode: getDbMode(), message: err.message });
   }
 });
 
@@ -490,7 +515,7 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
       }
 
       const id = 'u-' + crypto.randomBytes(6).toString('hex');
-      const passwordHash = bcrypt.hashSync(password, 10);
+      const passwordHash = await bcrypt.hash(password, 10);
       const vipUntil = role === 'admin' ? new Date(Date.now() + 365 * 86400000).toISOString() : null;
       const today = getTehranDateString();
 
@@ -524,7 +549,10 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
 
     const { rows } = await query('SELECT * FROM users WHERE phone = $1', [phone]);
     const user = rows[0];
-    if (!user || !bcrypt.compareSync(password, user.password_hash)) {
+    // Always run bcrypt (against a dummy hash for unknown phones) so login
+    // timing does not enumerate registered phone numbers.
+    const passwordOk = await bcrypt.compare(password, user ? user.password_hash : DUMMY_PASSWORD_HASH);
+    if (!user || !passwordOk) {
       return res.status(401).json({ error: 'شماره موبایل یا رمز عبور نادرست است.' });
     }
 
@@ -1176,10 +1204,11 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
 app.post('/api/quiz/answer', optionalAuth, async (req, res) => {
   try {
     const questionId = String(req.body.questionId || '');
-    const selectedIndex = Number(req.body.selectedIndex);
+    // Strict parse: null/true/[] must NOT coerce to option 0/1 (Number(null)===0 bug).
+    const selectedIndex = parseBoundedInt(req.body.selectedIndex, 0, 3);
     const timeSpentSec = Math.min(3600, Math.max(1, Number(req.body.timeSpentSec) || 15));
 
-    if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex > 3) {
+    if (selectedIndex === null) {
       return res.status(400).json({ error: 'گزینه انتخابی نامعتبر است.' });
     }
 
@@ -1338,7 +1367,11 @@ app.post('/api/quiz/rate', requireAuth, async (req, res) => {
 // ================= Exam Mode: Atomic Bulk Submission =================
 app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
   try {
-    const questionIds = Array.isArray(req.body.questionIds) ? req.body.questionIds.slice(0, 200) : [];
+    // Dedupe (preserve order): duplicate IDs previously inflated correct/wrong
+    // counts, score600 and XP farming (same question counted N times).
+    const questionIds = Array.isArray(req.body.questionIds)
+      ? [...new Set(req.body.questionIds.map((x) => String(x || '')).filter(Boolean))].slice(0, 200)
+      : [];
     const answers = req.body.answers && typeof req.body.answers === 'object' ? req.body.answers : {};
     const elapsedSec = Math.max(1, Number(req.body.elapsedSec) || 60);
 
@@ -1364,8 +1397,9 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
       const q = qMap.get(qId);
       if (!q) continue;
       const rawSel = answers[qId];
-      const hasSel = rawSel !== undefined && rawSel !== null && Number.isInteger(Number(rawSel)) && Number(rawSel) >= 0 && Number(rawSel) <= 3;
-      const sel = hasSel ? Number(rawSel) : null;
+      // Strict parse (rejects true/null/[] coercions); invalid/missing = blank.
+      const sel = parseBoundedInt(rawSel, 0, 3);
+      const hasSel = sel !== null;
       const isCorrect = hasSel ? sel === Number(q.correct_index) : null;
 
       if (!hasSel) {
@@ -1536,8 +1570,8 @@ app.post('/api/progress/toggle', requireAuth, async (req, res) => {
 app.post('/api/progress/highlight', requireAuth, async (req, res) => {
   try {
     const lessonId = String(req.body.lessonId || '');
-    const pearlIndex = Number(req.body.pearlIndex);
-    if (!Number.isInteger(pearlIndex) || pearlIndex < 0 || pearlIndex > 200) {
+    const pearlIndex = parseBoundedInt(req.body.pearlIndex, 0, 200);
+    if (pearlIndex === null) {
       return res.status(400).json({ error: 'شماره نکته نامعتبر است.' });
     }
     const lCheck = await query('SELECT id FROM lessons WHERE id = $1', [lessonId]);
@@ -1584,8 +1618,8 @@ app.post('/api/progress/merge', requireAuth, async (req, res) => {
 
         for (const [qId, ans] of answers) {
           if (!validMap.has(qId) || !ans) continue;
-          const sel = Number(ans.selectedIndex);
-          if (!Number.isInteger(sel) || sel < 0 || sel > 3) continue;
+          const sel = parseBoundedInt(ans.selectedIndex, 0, 3);
+          if (sel === null) continue;
           const isCorr = sel === validMap.get(qId);
           await client.query(`
             INSERT INTO user_question_progress (user_id, question_id, selected_index, is_correct, answered_at, fsrs_box, fsrs_reps, next_review_at, xp_awarded)
@@ -1778,9 +1812,9 @@ app.post('/api/progress/note', requireAuth, async (req, res) => {
 app.post('/api/progress/explanation-highlight', requireAuth, async (req, res) => {
   try {
     const questionId = String(req.body.questionId || '').trim();
-    const segmentIndex = Number(req.body.segmentIndex);
+    const segmentIndex = parseBoundedInt(req.body.segmentIndex, 0, 200);
     const color = String(req.body.color || 'amber').trim();
-    if (!Number.isInteger(segmentIndex) || segmentIndex < 0 || segmentIndex > 200) {
+    if (segmentIndex === null) {
       return res.status(400).json({ error: 'شماره بخش پاسخنامه نامعتبر است.' });
     }
     const qCheck = await query('SELECT id FROM questions WHERE id = $1', [questionId]);
@@ -2047,12 +2081,45 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
         : 'آزمون دستیاری پزشکی ایران دوره ۵۴';
 
     const aiConfig = await loadAiConfig();
+    // Parity with generate-questions/generate-capsule: enforce the admin-set
+    // userAccess policy and the daily AI quota on the tutor endpoint too
+    // (previously any logged-in user could bypass both via direct API calls).
+    const tutorRuntime = getAiRuntimeStatus(aiConfig);
+    const isAdminTutor = req.user.role === 'admin';
+    const tutorToday = getTehranDateString();
+    if (!isAdminTutor) {
+      if (tutorRuntime.userAccess === 'admin_only') {
+        return res.status(403).json({ error: 'استاد هوشمند در حال حاضر فقط برای مدیران سیستم فعال است.' });
+      }
+      if (tutorRuntime.userAccess === 'vip' && !vip) {
+        return res.status(403).json({ error: 'استفاده از استاد هوشمند ویژه مشترکین VIP است.', vipRequired: true });
+      }
+      const usageRes = await query(
+        'SELECT generations_count FROM user_ai_usage WHERE user_id = $1 AND usage_date = $2',
+        [req.user.id, tutorToday]
+      );
+      const usedToday = usageRes.rows[0]?.generations_count || 0;
+      if (usedToday >= tutorRuntime.dailyUserQuota) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${tutorRuntime.dailyUserQuota} نوبت) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+    }
     const { text, engineInfo } = await generateTextWithAi({
       config: aiConfig,
       systemInstruction: 'تو استاد برتر آزمون دستیاری پزشکی ایران (دوره ۵۴ - رفرنس‌های هریسون ۲۲، لارنس ۷، امینوف ۱۱، نلسون ۹، بکمن ۹) هستی. کوتاه، دقیق، بالینی و به فارسی روان پاسخ بده.',
       prompt: `زمینه:\n${contextText}\n\nسوال داوطلب:\n${prompt}`,
       expectJson: false
     });
+    if (!isAdminTutor) {
+      await query(
+        `INSERT INTO user_ai_usage (user_id, usage_date, generations_count, updated_at)
+         VALUES ($1, $2, 1, NOW())
+         ON CONFLICT (user_id, usage_date)
+         DO UPDATE SET generations_count = user_ai_usage.generations_count + 1, updated_at = NOW()`,
+        [req.user.id, tutorToday]
+      ).catch(() => {});
+    }
     res.json({ reply: text, source: engineInfo.mode === 'manual' ? 'manual-api' : 'gemini', model: engineInfo.model });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message || 'خطا در پردازش سوال بالینی.' });
@@ -2060,7 +2127,7 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
 });
 
 // ================= Smart Acronym & Mnemonic Generator (سرواژه‌ساز هوشمند) =================
-app.post('/api/mnemonic', mnemonicLimiter, optionalAuth, async (req, res) => {
+app.post('/api/mnemonic', mnemonicLimiter, requireAuth, async (req, res) => {
   try {
     const items = req.body.items ?? req.body.text ?? '';
     const language = req.body.language === 'en' ? 'en' : 'fa';
@@ -2100,7 +2167,7 @@ app.post('/api/mnemonic', mnemonicLimiter, optionalAuth, async (req, res) => {
   }
 });
 
-app.post('/api/mnemonic/parse-speech', mnemonicLimiter, optionalAuth, async (req, res) => {
+app.post('/api/mnemonic/parse-speech', mnemonicLimiter, requireAuth, async (req, res) => {
   try {
     const transcript = String(req.body.transcript || '').trim();
     const language = req.body.language === 'en' ? 'en' : 'fa';
@@ -2128,7 +2195,7 @@ app.post('/api/mnemonic/parse-speech', mnemonicLimiter, optionalAuth, async (req
   }
 });
 
-app.post('/api/mnemonic/transcribe-audio', mnemonicLimiter, optionalAuth, async (req, res) => {
+app.post('/api/mnemonic/transcribe-audio', mnemonicLimiter, requireAuth, async (req, res) => {
   try {
     const audioBase64 = String(req.body.audioBase64 || '').trim();
     const mimeType = String(req.body.mimeType || 'audio/webm').trim();
@@ -2665,10 +2732,12 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
         'SELECT code, percent FROM coupons WHERE UPPER(code) = $1 AND active = TRUE',
         [String(couponCode).trim().toUpperCase()]
       );
-      if (cRes.rows[0]) {
-        discountPercent = cRes.rows[0].percent;
-        appliedCoupon = cRes.rows[0].code;
+      if (!cRes.rows[0]) {
+        // Never silently charge full price for an invalid/expired coupon code.
+        return res.status(400).json({ error: 'کد تخفیف نامعتبر یا منقضی است.' });
       }
+      discountPercent = cRes.rows[0].percent;
+      appliedCoupon = cRes.rows[0].code;
     }
 
     const finalAmountToman = Math.max(0, Math.round((plan.price * (100 - discountPercent)) / 100));
@@ -2703,8 +2772,13 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
     const baseUrl = String(process.env.BASE_URL || `${req.protocol}://${req.get('host')}`).trim().replace(/\/+$/, '');
 
     // درگاه واقعی زیبال (Zibal)
+    const failPendingPayment = () => query(
+      `UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]
+    ).catch(() => {});
+
     if (payCfg.mode === 'zibal') {
       if (!payCfg.zibalMerchant) {
+        await failPendingPayment();
         return res.status(503).json({ error: 'درگاه زیبال پیکربندی نشده است (ZIBAL_MERCHANT).' });
       }
       try {
@@ -2729,8 +2803,10 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
             paymentUrl: `https://gateway.zibal.ir/start/${zData.trackId}`
           });
         }
+        await failPendingPayment();
         return res.status(502).json({ error: 'خطا در اتصال به درگاه زیبال: ' + (zData.message || zData.result) });
       } catch (e) {
+        await failPendingPayment();
         return res.status(502).json({ error: 'عدم دسترسی به سرور زیبال: ' + e.message });
       }
     }
@@ -2738,6 +2814,7 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
     // درگاه واقعی زرین‌پال (Zarinpal v4 + پشتیبانی از ZARINPAL_SANDBOX)
     if (payCfg.mode === 'zarinpal') {
       if (!payCfg.zarinpalMerchant) {
+        await failPendingPayment();
         return res.status(503).json({ error: 'درگاه زرین‌پال پیکربندی نشده است (ZARINPAL_MERCHANT).' });
       }
       try {
@@ -2761,8 +2838,10 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
             paymentUrl: `${payCfg.zarinpalStartPayBase}/${zpData.data.authority}`
           });
         }
+        await failPendingPayment();
         return res.status(502).json({ error: 'خطا در اتصال به درگاه زرین‌پال.' });
       } catch (e) {
+        await failPendingPayment();
         return res.status(502).json({ error: 'عدم دسترسی به زرین‌پال: ' + e.message });
       }
     }
@@ -2803,6 +2882,12 @@ app.post('/api/payment/sandbox-complete', paymentLimiter, requireAuth, async (re
       if (payment.status === 'paid') {
         const uRes = await client.query('SELECT * FROM users WHERE id = $1', [req.user.id]);
         return { alreadyPaid: true, refId: payment.ref_id, user: uRes.rows[0], planTitle: payment.plan_title };
+      }
+      if (payment.status === 'failed' && success) {
+        // A cancelled/failed order must never activate a subscription.
+        const err = new Error('این سفارش قبلاً لغو شده است؛ لطفاً سفارش جدیدی ثبت کنید.');
+        err.status = 409;
+        throw err;
       }
       if (!success) {
         await client.query(`UPDATE payments SET status = 'failed' WHERE id = $1`, [payment.id]);
@@ -3090,12 +3175,12 @@ app.post('/api/admin/questions', requireAdmin, async (req, res) => {
     const stem = String(q.stem || '').trim();
     const subjectId = String(q.subjectId || '').trim();
     const options = Array.isArray(q.options) ? q.options.map(o => String(o || '').trim()) : [];
-    const correctIndex = Number(q.correctIndex);
+    const correctIndex = parseBoundedInt(q.correctIndex, 0, 3);
 
     if (!subjectId || stem.length < 5 || options.length !== 4 || options.some(o => !o)) {
       return res.status(400).json({ error: 'اطلاعات سوال ناقص است (درس، متن سوال و دقیقاً ۴ گزینه غیرخالی الزامی است).' });
     }
-    if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex > 3) {
+    if (correctIndex === null) {
       return res.status(400).json({ error: 'شماره گزینه صحیح باید بین ۰ تا ۳ باشد.' });
     }
 
@@ -3147,9 +3232,9 @@ app.put('/api/admin/questions/:id', requireAdmin, async (req, res) => {
     const options = Array.isArray(q.options) && q.options.length === 4
       ? q.options.map(o => String(o || '').trim())
       : old.options;
-    const correctIndex = q.correctIndex !== undefined ? Number(q.correctIndex) : Number(old.correct_index);
+    const correctIndex = q.correctIndex !== undefined ? parseBoundedInt(q.correctIndex, 0, 3) : Number(old.correct_index);
 
-    if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex > 3 || options.some(o => !o)) {
+    if (correctIndex === null || options.some(o => !o)) {
       return res.status(400).json({ error: 'گزینه‌ها یا شماره پاسخ صحیح نامعتبر است.' });
     }
 
@@ -3703,8 +3788,13 @@ app.post('/api/admin/codes', requireAdmin, async (req, res) => {
 });
 
 app.delete('/api/admin/codes/:code', requireAdmin, async (req, res) => {
-  await query('DELETE FROM admin_codes WHERE code = $1', [req.params.code]);
-  res.json({ message: 'کد ادمین حذف شد.' });
+  try {
+    await query('DELETE FROM admin_codes WHERE code = $1', [req.params.code]);
+    res.json({ message: 'کد ادمین حذف شد.' });
+  } catch (err) {
+    console.error('Delete admin code error:', err);
+    res.status(500).json({ error: 'خطا در حذف کد ادمین.' });
+  }
 });
 
 // مدیریت کدهای تخفیف
@@ -3728,8 +3818,13 @@ app.post('/api/admin/coupons', requireAdmin, async (req, res) => {
 });
 
 app.delete('/api/admin/coupons/:code', requireAdmin, async (req, res) => {
-  await query('DELETE FROM coupons WHERE code = $1', [req.params.code]);
-  res.json({ message: 'کد تخفیف حذف شد.' });
+  try {
+    await query('DELETE FROM coupons WHERE code = $1', [req.params.code]);
+    res.json({ message: 'کد تخفیف حذف شد.' });
+  } catch (err) {
+    console.error('Delete coupon error:', err);
+    res.status(500).json({ error: 'خطا در حذف کد تخفیف.' });
+  }
 });
 
 // تنظیمات تاریخ آزمون و متادیتا از پنل مدیریت
@@ -4410,6 +4505,14 @@ app.post('/api/admin/taxonomy/auto-tag', requireAdmin, adminBatchLimiter, async 
     console.error('Auto-tag taxonomy error:', err);
     res.status(err.status || 500).json({ error: err.message || 'خطا در اجرای موتور برچسب‌گذاری بسته‌مجموعه.' });
   }
+});
+
+// ================= Final JSON Error Handler (no HTML stack pages for API) =================
+app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
+  if (res.headersSent) return next(err);
+  console.error('Unhandled API error:', err);
+  const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
+  res.status(status).json({ error: status === 500 ? 'خطای داخلی سرور.' : (err.message || 'خطای سرور.') });
 });
 
 // ================= Unmatched API 404 Guard (BEFORE Static & SPA Fallback) =================

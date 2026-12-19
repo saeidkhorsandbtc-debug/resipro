@@ -32,3 +32,36 @@ test('embedded PGlite initializes schema, seeds data, and supports Postgres quer
 
   await pool.end();
 });
+
+test('production refuses silent PGlite fallback when DATABASE_URL is configured but unreachable', async () => {
+  const { execFile } = require('node:child_process');
+  const script = `
+    const { query } = require(${JSON.stringify(require('node:path').join(__dirname, 'pool.js'))});
+    query('SELECT 1')
+      .then(() => { console.log('QUERY_OK'); process.exit(0); })
+      .catch((e) => { console.log('QUERY_ERR: ' + e.message); process.exit(2); });
+  `;
+  const run = (extraEnv) => new Promise((resolve) => {
+    execFile(process.execPath, ['-e', script], {
+      timeout: 30000,
+      env: {
+        ...process.env,
+        DATABASE_URL: 'postgresql://user:pass@127.0.0.1:59999/unreachable',
+        PG_SSL: 'false',
+        ...extraEnv
+      }
+    }, (err, stdout, stderr) => {
+      resolve({ code: err ? err.code : 0, out: `${stdout}\n${stderr}` });
+    });
+  });
+
+  // Production without explicit opt-in: must fail loudly, never serve PGlite.
+  const prod = await run({ NODE_ENV: 'production', ALLOW_PGLITE_FALLBACK: 'false' });
+  assert.equal(prod.code, 2, `expected query failure in production, got: ${prod.out}`);
+  assert.match(prod.out, /configured but unreachable/);
+
+  // Explicit opt-in restores the dev fallback.
+  const opted = await run({ NODE_ENV: 'production', ALLOW_PGLITE_FALLBACK: 'true' });
+  assert.equal(opted.code, 0, `expected fallback opt-in to succeed, got: ${opted.out}`);
+  assert.match(opted.out, /QUERY_OK/);
+});
