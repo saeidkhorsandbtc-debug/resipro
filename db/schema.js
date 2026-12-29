@@ -16,7 +16,7 @@ const {
   autoTagRecordClosedSet
 } = require('../public/syllabus-engine');
 
-const SYLLABUS_FILE_PATH = path.resolve(__dirname, '..', 'public', 'assets', 'aistudio', 'syllabus_cycle54_58ed0ca4.json');
+const SYLLABUS_FILE_PATH = path.resolve(__dirname, '..', 'public', 'assets', 'syllabus', 'syllabus_cycle54.json');
 let _cachedSyllabusIndex = null;
 
 function getServerSyllabusIndex() {
@@ -279,6 +279,68 @@ CREATE TABLE IF NOT EXISTS user_concept_progress (
 );
 CREATE INDEX IF NOT EXISTS idx_ucp_user ON user_concept_progress(user_id);
 CREATE INDEX IF NOT EXISTS idx_ucp_concept ON user_concept_progress(concept_id);
+
+-- ================= Hardening Indexes & CHECK Constraints (Idempotent) =================
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_track_id_unique ON payments(track_id) WHERE track_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_authority_unique ON payments(authority) WHERE authority IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(status);
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_plans_positive_days') THEN
+    ALTER TABLE plans ADD CONSTRAINT chk_plans_positive_days CHECK (days > 0) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_plans_nonneg_price') THEN
+    ALTER TABLE plans ADD CONSTRAINT chk_plans_nonneg_price CHECK (price >= 0 AND (old_price IS NULL OR old_price >= 0)) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_questions_options_len4') THEN
+    ALTER TABLE questions ADD CONSTRAINT chk_questions_options_len4 CHECK (jsonb_typeof(options) = 'array' AND jsonb_array_length(options) = 4) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_questions_mapping_conf') THEN
+    ALTER TABLE questions ADD CONSTRAINT chk_questions_mapping_conf CHECK (mapping_confidence BETWEEN 0 AND 1) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_questions_review_status') THEN
+    ALTER TABLE questions ADD CONSTRAINT chk_questions_review_status CHECK (review_status IN ('unmapped', 'pending_review', 'verified')) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_lessons_mapping_conf') THEN
+    ALTER TABLE lessons ADD CONSTRAINT chk_lessons_mapping_conf CHECK (mapping_confidence BETWEEN 0 AND 1) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_lessons_review_status') THEN
+    ALTER TABLE lessons ADD CONSTRAINT chk_lessons_review_status CHECK (review_status IN ('unmapped', 'pending_review', 'verified')) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_capsules_mapping_conf') THEN
+    ALTER TABLE study_capsules ADD CONSTRAINT chk_capsules_mapping_conf CHECK (mapping_confidence BETWEEN 0 AND 1) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_capsules_review_status') THEN
+    ALTER TABLE study_capsules ADD CONSTRAINT chk_capsules_review_status CHECK (review_status IN ('unmapped', 'pending_review', 'verified')) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_uqp_selected_index') THEN
+    ALTER TABLE user_question_progress ADD CONSTRAINT chk_uqp_selected_index CHECK (selected_index IS NULL OR selected_index BETWEEN 0 AND 3) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_uqp_nonneg_counters') THEN
+    ALTER TABLE user_question_progress ADD CONSTRAINT chk_uqp_nonneg_counters CHECK (time_spent_sec >= 0 AND fsrs_box >= 0 AND fsrs_reps >= 0 AND fsrs_lapses >= 0) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_usa_ranges') THEN
+    ALTER TABLE user_stage_attempts ADD CONSTRAINT chk_usa_ranges CHECK (stage_number >= 1 AND pct BETWEEN 0 AND 100 AND score600 >= 0 AND correct_count >= 0 AND wrong_count >= 0 AND blank_count >= 0) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_ucp_ranges') THEN
+    ALTER TABLE user_concept_progress ADD CONSTRAINT chk_ucp_ranges CHECK (attempts >= 0 AND correct_count >= 0 AND mastery_pct BETWEEN 0 AND 100) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_admin_codes_uses') THEN
+    ALTER TABLE admin_codes ADD CONSTRAINT chk_admin_codes_uses CHECK (max_uses >= 0 AND used_count >= 0) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_payments_amounts') THEN
+    ALTER TABLE payments ADD CONSTRAINT chk_payments_amounts CHECK (days > 0 AND original_price >= 0 AND amount_toman >= 0 AND discount_percent BETWEEN 0 AND 100) NOT VALID;
+  END IF;
+END $$;
 `;
 
 function getTehranDateString() {
@@ -532,7 +594,11 @@ async function migrateTaxonomyData(client) {
        ON CONFLICT (user_id, concept_id) DO UPDATE SET
          attempts = GREATEST(user_concept_progress.attempts, EXCLUDED.attempts),
          correct_count = GREATEST(user_concept_progress.correct_count, EXCLUDED.correct_count),
-         mastery_pct = EXCLUDED.mastery_pct`,
+         mastery_pct = CASE
+           WHEN GREATEST(user_concept_progress.attempts, EXCLUDED.attempts) > 0
+             THEN LEAST(100, ROUND((GREATEST(user_concept_progress.correct_count, EXCLUDED.correct_count)::numeric / GREATEST(user_concept_progress.attempts, EXCLUDED.attempts)) * 100)::smallint)
+           ELSE 0
+         END`,
       [entry.userId, entry.conceptId, entry.attempts, entry.correct, masteryPct]
     );
   }

@@ -59,6 +59,21 @@ const featureState = {
   }
 };
 
+let capDetailReqId = 0;
+let bmReqId = 0;
+let syllabusConceptReqId = 0;
+
+function bindHideOnImageError(root) {
+  if (!root) return;
+  root.querySelectorAll('img[data-hide-on-error]').forEach((img) => {
+    if (img.complete && img.naturalWidth === 0) {
+      img.style.display = 'none';
+      return;
+    }
+    img.addEventListener('error', () => { img.style.display = 'none'; }, { once: true });
+  });
+}
+
 // ================= بارگذاری کاتالوگ امکانات =================
 async function loadFeaturesCatalog() {
   try {
@@ -587,7 +602,7 @@ async function renderMindmapsView() {
       </div>
       <div class="visual-banner-media lineart-art-frame">
         <span class="visual-fallback-icon">${typeof medIcon === 'function' ? medIcon('mindmaps', { size: 42 }) : ''}</span>
-        <img src="/assets/visuals/lineart-mindmap.jpg" alt="تصویرسازی خطی مایندمپ بالینی مدومایند" referrerpolicy="no-referrer" onerror="this.style.display='none'" />
+        <img src="/assets/visuals/lineart-mindmap.jpg" alt="تصویرسازی خطی مایندمپ بالینی مدومایند" referrerpolicy="no-referrer" data-hide-on-error="1" />
       </div>
     </div>
 
@@ -604,6 +619,7 @@ async function renderMindmapsView() {
 
     <div id="mmListArea" class="cards-responsive-grid"></div>
   `;
+  bindHideOnImageError(el);
 
   function renderMindmapsListOnly() {
     const area = $('#mmListArea', el);
@@ -674,6 +690,7 @@ async function renderMindmapsView() {
 async function openCapsuleDetail(capId) {
   const cap = (featureState.capsules || []).find(x => x.id === capId);
   if (!cap) return;
+  const reqId = ++capDetailReqId;
   featureState.activeCapsuleId = cap.id;
   featureState.capEmbeddedQ = null;
   featureState.capEmbeddedAnswer = null;
@@ -686,6 +703,7 @@ async function openCapsuleDetail(capId) {
         method: 'POST',
         body: JSON.stringify({ mode: 'study', source: 'single', questionId: cap.embeddedQuestionId })
       });
+      if (reqId !== capDetailReqId || featureState.activeCapsuleId !== cap.id) return;
       featureState.capEmbeddedQ = res.questions?.[0] || null;
       renderCapsulesView();
     } catch {}
@@ -960,7 +978,7 @@ async function renderCapsulesView() {
       </div>
       <div class="visual-banner-media lineart-art-frame">
         <span class="visual-fallback-icon">${typeof medIcon === 'function' ? medIcon('capsules', { size: 42 }) : ''}</span>
-        <img src="/assets/visuals/lineart-capsule.jpg" alt="تصویرسازی خطی کپسول‌های یادگیری میکرومبحثی" referrerpolicy="no-referrer" onerror="this.style.display='none'" />
+        <img src="/assets/visuals/lineart-capsule.jpg" alt="تصویرسازی خطی کپسول‌های یادگیری میکرومبحثی" referrerpolicy="no-referrer" data-hide-on-error="1" />
       </div>
     </div>
 
@@ -977,6 +995,7 @@ async function renderCapsulesView() {
 
     <div id="capListArea" class="cards-responsive-grid"></div>
   `;
+  bindHideOnImageError(el);
 
   function renderCapsulesListOnly() {
     const area = $('#capListArea', el);
@@ -1219,7 +1238,7 @@ async function renderExamStagesView() {
       </div>
       <div class="visual-banner-media lineart-art-frame">
         <span class="visual-fallback-icon">${typeof medIcon === 'function' ? medIcon('stages', { size: 42 }) : ''}</span>
-        <img src="/assets/visuals/lineart-stages.jpg" alt="تصویرسازی خطی برنامه آزمون‌های مرحله‌ای" referrerpolicy="no-referrer" onerror="this.style.display='none'" />
+        <img src="/assets/visuals/lineart-stages.jpg" alt="تصویرسازی خطی برنامه آزمون‌های مرحله‌ای" referrerpolicy="no-referrer" data-hide-on-error="1" />
       </div>
     </div>
 
@@ -1255,6 +1274,7 @@ async function renderExamStagesView() {
       `).join('')}
     </div>
   `;
+  bindHideOnImageError(el);
 
   $$('[data-st-track]', el).forEach(btn => btn.addEventListener('click', () => {
     featureState.stageTrack = btn.dataset.stTrack;
@@ -1390,6 +1410,7 @@ async function renderSmartReviewView() {
 // ================= ۷. صفحه بوکمارک‌ها و یادداشت‌های من (با تفکیک مبحثی هوشمند) =================
 async function renderBookmarksView() {
   const el = $('#view-bookmarks');
+  const reqId = ++bmReqId;
   el.innerHTML = typeof renderSkeletonGrid === 'function'
     ? renderSkeletonGrid(4)
     : `<div class="empty-state"><span class="material-symbols-rounded">sync</span><p>در حال دسته‌بندی مبحثی بوکمارک‌ها...</p></div>`;
@@ -1402,8 +1423,10 @@ async function renderBookmarksView() {
     if (state.user) {
       try {
         const res = await api(`/api/bookmarks?filter=${featureState.bookmarksTab}`);
+        if (reqId !== bmReqId) return;
         items = res.items || [];
       } catch (err) {
+        if (reqId !== bmReqId) return;
         showToast(err.message, 'error');
       }
     } else {
@@ -1422,37 +1445,8 @@ async function renderBookmarksView() {
       }
     }
   }
+  if (reqId !== bmReqId) return;
   featureState.bookmarksItems = items;
-
-  const qSearch = featureState.bookmarksSearch.trim().toLowerCase();
-  const filtered = qSearch
-    ? items.filter(it =>
-        (it.stemPreview || '').toLowerCase().includes(qSearch) ||
-        (it.subtopic || '').toLowerCase().includes(qSearch) ||
-        (it.personalNote || '').toLowerCase().includes(qSearch)
-      )
-    : items;
-
-  const filteredMnemonics = qSearch
-    ? savedMnemonics.filter(m =>
-        (m.code || '').toLowerCase().includes(qSearch) ||
-        (m.meaning || '').toLowerCase().includes(qSearch) ||
-        (m.contextLabel || '').toLowerCase().includes(qSearch) ||
-        (m.mapping || []).some(x => (x.item || '').toLowerCase().includes(qSearch))
-      )
-    : savedMnemonics;
-
-  // گروه‌بندی هوشمند بر اساس درس -> مبحث
-  const groups = new Map();
-  for (const item of filtered) {
-    const subName = state.subjects.find(s => s.id === item.subjectId)?.name || item.subjectId;
-    const gKey = `${item.subjectId}::${item.subtopic}`;
-    if (!groups.has(gKey)) {
-      groups.set(gKey, { key: gKey, subjectId: item.subjectId, subjectName: subName, subtopic: item.subtopic, items: [] });
-    }
-    groups.get(gKey).items.push(item);
-  }
-  const groupList = Array.from(groups.values());
 
   el.innerHTML = `
     <div class="seg-tabs">
@@ -1465,7 +1459,44 @@ async function renderBookmarksView() {
       <input id="bmSearchInput" class="form-input" placeholder="${isMnemonicsTab ? 'جستجو در سرواژه، توضیح یا مراحل بالینی...' : 'جستجو در مبحث، متن سوال یا یادداشت شخصی...'}" value="${esc(featureState.bookmarksSearch)}" />
     </div>
 
-    ${isMnemonicsTab ? `
+    <div id="bmListArea"></div>
+  `;
+
+  function renderBookmarksListOnly() {
+    const area = $('#bmListArea', el);
+    if (!area) return;
+    const currentMnemonics = window.ResiProMnemonic?.getSaved ? window.ResiProMnemonic.getSaved() : savedMnemonics;
+    const qSearch = (featureState.bookmarksSearch || '').trim().toLowerCase();
+    const filtered = qSearch
+      ? items.filter(it =>
+          (it.stemPreview || '').toLowerCase().includes(qSearch) ||
+          (it.subtopic || '').toLowerCase().includes(qSearch) ||
+          (it.personalNote || '').toLowerCase().includes(qSearch)
+        )
+      : items;
+
+    const filteredMnemonics = qSearch
+      ? currentMnemonics.filter(m =>
+          (m.code || '').toLowerCase().includes(qSearch) ||
+          (m.meaning || '').toLowerCase().includes(qSearch) ||
+          (m.contextLabel || '').toLowerCase().includes(qSearch) ||
+          (m.mapping || []).some(x => (x.item || '').toLowerCase().includes(qSearch))
+        )
+      : currentMnemonics;
+
+    // گروه‌بندی هوشمند بر اساس درس -> مبحث
+    const groups = new Map();
+    for (const item of filtered) {
+      const subName = state.subjects.find(s => s.id === item.subjectId)?.name || item.subjectId;
+      const gKey = `${item.subjectId}::${item.subtopic}`;
+      if (!groups.has(gKey)) {
+        groups.set(gKey, { key: gKey, subjectId: item.subjectId, subjectName: subName, subtopic: item.subtopic, items: [] });
+      }
+      groups.get(gKey).items.push(item);
+    }
+    const groupList = Array.from(groups.values());
+
+    area.innerHTML = isMnemonicsTab ? `
       <div style="display:flex;justify-content:flex-end;margin-bottom:12px;">
         <button type="button" class="btn btn-emerald" id="bmOpenMnemonicBtn" style="min-height:38px;padding:7px 14px;font-size:0.78rem;">
           <span class="material-symbols-rounded" style="font-size:18px;">auto_awesome</span>
@@ -1547,8 +1578,40 @@ async function renderBookmarksView() {
           ? 'هنوز تستی را بوکمارک نکرده‌اید. هنگام حل تست روی آیکون بوکمارک بزنید تا اینجا با تفکیک مبحثی مرتب شود.'
           : 'هنوز یادداشت یا رمزگذاری شخصی روی تست‌ها ثبت نکرده‌اید.'}</p>
       </div>
-    `}
-  `;
+    `;
+
+    $('#bmOpenMnemonicBtn', area)?.addEventListener('click', () => {
+      if (typeof openMnemonicModal === 'function') openMnemonicModal();
+    });
+    $$('[data-bm-del-mn]', area).forEach(btn => btn.addEventListener('click', () => {
+      window.ResiProMnemonic?.removeSaved(btn.dataset.bmDelMn);
+    }));
+    $$('[data-bm-copy-mn]', area).forEach(btn => btn.addEventListener('click', async () => {
+      const found = currentMnemonics.find(x => x.id === btn.dataset.bmCopyMn);
+      if (!found || !window.ResiProMnemonic?.formatText) return;
+      try {
+        await navigator.clipboard.writeText(window.ResiProMnemonic.formatText(found));
+        showToast('متن سرواژه کپی شد.', 'success');
+      } catch {
+        showToast('کپی خودکار انجام نشد.', 'error');
+      }
+    }));
+    $$('[data-bm-run-group]', area).forEach(btn => btn.addEventListener('click', () => {
+      const grp = groups.get(btn.dataset.bmRunGroup);
+      if (!grp) return;
+      launchQuizFromServer({
+        mode: 'study',
+        source: 'batch',
+        questionIds: grp.items.map(x => x.id),
+        title: `مرور ${grp.subjectName} — ${grp.subtopic}`
+      });
+    }));
+    $$('[data-bm-open-q]', area).forEach(btn => btn.addEventListener('click', () => {
+      launchQuizFromServer({ mode: 'study', source: 'single', questionId: btn.dataset.bmOpenQ, title: 'مرور تست نشان‌شده' });
+    }));
+  }
+
+  renderBookmarksListOnly();
 
   $$('[data-bm-tab]', el).forEach(btn => btn.addEventListener('click', () => {
     featureState.bookmarksTab = btn.dataset.bmTab;
@@ -1556,37 +1619,8 @@ async function renderBookmarksView() {
   }));
   $('#bmSearchInput', el)?.addEventListener('input', (e) => {
     featureState.bookmarksSearch = e.target.value;
-    renderBookmarksView();
+    renderBookmarksListOnly();
   });
-  $('#bmOpenMnemonicBtn', el)?.addEventListener('click', () => {
-    if (typeof openMnemonicModal === 'function') openMnemonicModal();
-  });
-  $$('[data-bm-del-mn]', el).forEach(btn => btn.addEventListener('click', () => {
-    window.ResiProMnemonic?.removeSaved(btn.dataset.bmDelMn);
-  }));
-  $$('[data-bm-copy-mn]', el).forEach(btn => btn.addEventListener('click', async () => {
-    const found = savedMnemonics.find(x => x.id === btn.dataset.bmCopyMn);
-    if (!found || !window.ResiProMnemonic?.formatText) return;
-    try {
-      await navigator.clipboard.writeText(window.ResiProMnemonic.formatText(found));
-      showToast('متن سرواژه کپی شد.', 'success');
-    } catch {
-      showToast('کپی خودکار انجام نشد.', 'error');
-    }
-  }));
-  $$('[data-bm-run-group]', el).forEach(btn => btn.addEventListener('click', () => {
-    const grp = groups.get(btn.dataset.bmRunGroup);
-    if (!grp) return;
-    launchQuizFromServer({
-      mode: 'study',
-      source: 'batch',
-      questionIds: grp.items.map(x => x.id),
-      title: `مرور ${grp.subjectName} — ${grp.subtopic}`
-    });
-  }));
-  $$('[data-bm-open-q]', el).forEach(btn => btn.addEventListener('click', () => {
-    launchQuizFromServer({ mode: 'study', source: 'single', questionId: btn.dataset.bmOpenQ, title: 'مرور تست نشان‌شده' });
-  }));
 }
 
 // ================= ۸. گزارش و آنالیز مو به موی عملکرد روزانه =================
@@ -1768,7 +1802,7 @@ async function renderStudyAssistantView() {
       </div>
       <div class="visual-banner-media lineart-art-frame">
         <span class="visual-fallback-icon">${typeof medIcon === 'function' ? medIcon('assistant', { size: 42 }) : ''}</span>
-        <img src="/assets/visuals/lineart-assistant.jpg" alt="تصویرسازی خطی دستیار هوشمند تحلیل عملکرد پزشکی" referrerpolicy="no-referrer" onerror="this.style.display='none'" />
+        <img src="/assets/visuals/lineart-assistant.jpg" alt="تصویرسازی خطی دستیار هوشمند تحلیل عملکرد پزشکی" referrerpolicy="no-referrer" data-hide-on-error="1" />
       </div>
     </div>
 
@@ -1898,6 +1932,8 @@ async function renderStudyAssistantView() {
       `).join('')}
     `}
   `;
+
+  bindHideOnImageError(el);
 
   $$('[data-atab]', el).forEach(btn => btn.addEventListener('click', () => {
     featureState.assistantTab = btn.dataset.atab;
@@ -2989,7 +3025,9 @@ function jumpToSyllabusConcept(targetConceptId, { openSheet = false } = {}) {
 }
 
 async function openSyllabusConceptSheet(conceptId) {
+  const reqId = ++syllabusConceptReqId;
   await ensureSyllabusLoaded();
+  if (reqId !== syllabusConceptReqId) return;
   const cid = String(conceptId || '').trim().toUpperCase();
   const localConcept = syllabusState.index?.conceptMap.get(cid);
   if (!localConcept) return;
@@ -3016,6 +3054,8 @@ async function openSyllabusConceptSheet(conceptId) {
       capsules: []
     };
   }
+  const sheetOverlay = $('#sheetOverlay');
+  if (reqId !== syllabusConceptReqId || !sheetOverlay || sheetOverlay.classList.contains('hidden')) return;
 
   const c = detail.concept;
   const pr = detail.priority;
@@ -3139,8 +3179,8 @@ async function openSyllabusConceptSheet(conceptId) {
     btn.addEventListener('click', () => {
       const lessonId = btn.dataset.sheetOpenLesson;
       closeSheet();
-      if (typeof openLessonReader === 'function') {
-        openLessonReader(lessonId);
+      if (typeof openLessonDetail === 'function') {
+        openLessonDetail(lessonId);
       } else {
         state.selectedLessonId = lessonId;
         navigate('lesson-reader');
@@ -3292,9 +3332,10 @@ const adminTaxonomyState = {
   loading: false,
   autoTagging: false,
   cancelRequested: false,
+  searchTimer: null,
   batchScope: 'needs_review',
   batchPasses: 2,
-  progress: null, // { running, mode, passes, total, done, chunkIndex, totalChunks, currentSubject, verified, pending, unmapped, consensus, corrected, fallbackCount, lastError, finished, cancelled }
+  progress: null, // { running, mode, passes, total, done, failedCount, chunkIndex, totalChunks, currentSubject, verified, pending, unmapped, consensus, corrected, fallbackCount, lastError, finished, cancelled }
   data: null,
   draftSelections: {} // { [questionId]: string[] }
 };
@@ -3343,6 +3384,13 @@ function renderTaxProgressPanelHtml() {
         <div class="tax-live-stat is-warn"><span>نیازمند بررسی</span><strong>${faNum(p.pending)}</strong></div>
         <div class="tax-live-stat is-bad"><span>بدون تطابق</span><strong>${faNum(p.unmapped)}</strong></div>
       </div>
+
+      ${p.failedCount > 0 ? `
+        <div class="tax-progress-warn">
+          <span class="material-symbols-rounded" style="font-size:16px;">error_outline</span>
+          <span>پردازش ${faNum(p.failedCount)} سوال با خطا مواجه شد و ثبت نشد${p.lastError ? ` (${esc(p.lastError)})` : ''}.</span>
+        </div>
+      ` : ''}
 
       ${p.fallbackCount > 0 ? `
         <div class="tax-progress-warn">
@@ -3546,21 +3594,30 @@ async function renderAdminTaxonomyQueueTab() {
     adminTaxonomyState.batchPasses = parseInt(e.target.value, 10) || 2;
   });
 
+  clearTimeout(adminTaxonomyState.searchTimer);
+  adminTaxonomyState.searchTimer = null;
+
   $('#taxStatusFilter')?.addEventListener('change', (e) => {
+    clearTimeout(adminTaxonomyState.searchTimer);
+    adminTaxonomyState.searchTimer = null;
     adminTaxonomyState.status = e.target.value;
     adminTaxonomyState.page = 1;
     renderAdminTaxonomyQueueTab();
   });
   $('#taxSubjectFilter')?.addEventListener('change', (e) => {
+    clearTimeout(adminTaxonomyState.searchTimer);
+    adminTaxonomyState.searchTimer = null;
     adminTaxonomyState.subjectId = e.target.value;
     adminTaxonomyState.page = 1;
     renderAdminTaxonomyQueueTab();
   });
-  let searchTimer = null;
   $('#taxSearchInput')?.addEventListener('input', (e) => {
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
-      adminTaxonomyState.search = e.target.value.trim();
+    const val = e.target.value.trim();
+    clearTimeout(adminTaxonomyState.searchTimer);
+    adminTaxonomyState.searchTimer = setTimeout(() => {
+      adminTaxonomyState.searchTimer = null;
+      if (state.currentView !== 'admin' || state.adminTab !== 'taxonomy' || !$('#taxSearchInput')) return;
+      adminTaxonomyState.search = val;
       adminTaxonomyState.page = 1;
       renderAdminTaxonomyQueueTab();
     }, 280);
@@ -3593,7 +3650,9 @@ async function renderAdminTaxonomyQueueTab() {
       if (allIds.length === 0) {
         showToast('در این دامنه هیچ سوالی برای برچسب‌گذاری وجود ندارد.', 'info');
         adminTaxonomyState.autoTagging = false;
-        renderAdminTaxonomyQueueTab();
+        if (state.currentView === 'admin' && state.adminTab === 'taxonomy') {
+          renderAdminTaxonomyQueueTab();
+        }
         return;
       }
 
@@ -3609,6 +3668,7 @@ async function renderAdminTaxonomyQueueTab() {
         passes: mode === 'ai' ? passes : 1,
         total: allIds.length,
         done: 0,
+        failedCount: 0,
         chunkIndex: 0,
         totalChunks: chunks.length,
         currentSubject: 'در حال شروع بررسی...',
@@ -3663,7 +3723,7 @@ async function renderAdminTaxonomyQueueTab() {
           updateTaxProgressPanelDOM();
         } catch (chunkErr) {
           adminTaxonomyState.progress.lastError = chunkErr.message || 'خطای موقت در پردازش دسته';
-          adminTaxonomyState.progress.done += chunkIds.length;
+          adminTaxonomyState.progress.failedCount += chunkIds.length;
           updateTaxProgressPanelDOM();
         }
       }
@@ -3680,16 +3740,18 @@ async function renderAdminTaxonomyQueueTab() {
       const p = adminTaxonomyState.progress;
       showToast(
         p.cancelled
-          ? `عملیات متوقف شد (${faNum(p.done)} از ${faNum(p.total)} سوال ذخیره شد).`
-          : `بررسی کامل ${faNum(p.done)} سوال به پایان رسید: ${faNum(p.verified)} تایید قطعی و ${faNum(p.corrected)} اصلاح در دور بازبینی.`,
-        p.cancelled ? 'info' : 'success'
+          ? `عملیات متوقف شد (${faNum(p.done)} از ${faNum(p.total)} سوال ذخیره شد${p.failedCount > 0 ? `، ${faNum(p.failedCount)} ناموفق` : ''}).`
+          : `بررسی کامل ${faNum(p.done)} سوال به پایان رسید: ${faNum(p.verified)} تایید قطعی و ${faNum(p.corrected)} اصلاح در دور بازبینی${p.failedCount > 0 ? ` (${faNum(p.failedCount)} ناموفق)` : ''}.`,
+        p.cancelled || p.failedCount > 0 ? 'info' : 'success'
       );
     } catch (err) {
       showToast(err.message || 'خطا در اجرای موتور برچسب‌گذاری کامل.', 'error');
     } finally {
       adminTaxonomyState.autoTagging = false;
       adminTaxonomyState.cancelRequested = false;
-      renderAdminTaxonomyQueueTab();
+      if (state.currentView === 'admin' && state.adminTab === 'taxonomy') {
+        renderAdminTaxonomyQueueTab();
+      }
     }
   }
 
@@ -3888,16 +3950,16 @@ async function renderAdminAiLessonStudio(hostEl) {
 
   const idx = syllabusState.index;
   const subjects = idx.subjects || [];
-  if (!adminAiLessonState.subjectCode && subjects.length > 0) {
-    adminAiLessonState.subjectCode = subjects[0].subject_code;
-  }
-  // همگام‌سازی موضوع و فصل در صورت preselect
-  if (adminAiLessonState.selectedConceptIds.length > 0) {
+  // همگام‌سازی موضوع و فصل در صورت preselect قبل از مقداردهی پیش‌فرض
+  if (adminAiLessonState.selectedConceptIds.length > 0 && !adminAiLessonState.subjectCode) {
     const firstNode = idx.conceptMap.get(adminAiLessonState.selectedConceptIds[0]);
-    if (firstNode && !adminAiLessonState.subjectCode) {
+    if (firstNode) {
       adminAiLessonState.subjectCode = firstNode.subject_code;
       adminAiLessonState.chapterCode = firstNode.chapter_code;
     }
+  }
+  if (!adminAiLessonState.subjectCode && subjects.length > 0) {
+    adminAiLessonState.subjectCode = subjects[0].subject_code;
   }
 
   const activeSubject = subjects.find((s) => s.subject_code === adminAiLessonState.subjectCode) || subjects[0];
@@ -3981,7 +4043,7 @@ async function renderAdminAiLessonStudio(hostEl) {
         <div class="als-concept-grid" id="alsConceptsGrid">
           ${chapterConcepts.map((c) => {
             const isSel = adminAiLessonState.selectedConceptIds.includes(c.concept_id);
-            const st = statsMap[c.concept_id] || { totalQuestions: 0, totalLessons: 0 };
+            const st = statsMap[c.concept_id] || { questionCount: 0, lessonCount: 0 };
             const wCls = c.exam_weight_hint === 'high' ? 'is-high' : (c.exam_weight_hint === 'medium' ? 'is-med' : 'is-low');
             const wLbl = c.exam_weight_hint === 'high' ? 'پرتکرار' : (c.exam_weight_hint === 'medium' ? 'متوسط' : 'پایه');
             return `
@@ -3993,9 +4055,9 @@ async function renderAdminAiLessonStudio(hostEl) {
                 <div class="als-concept-fa">${esc(c.title_fa)}</div>
                 <div class="als-concept-en">${esc(c.title_en)}</div>
                 <div class="als-concept-meta tabular-nums">
-                  <span>${faNum(st.totalQuestions || 0)} تست</span>
+                  <span>${faNum(st.questionCount || 0)} تست</span>
                   <span>·</span>
-                  <span>${faNum(st.totalLessons || 0)} درسنامه</span>
+                  <span>${faNum(st.lessonCount || 0)} درسنامه</span>
                 </div>
               </button>
             `;
@@ -4163,8 +4225,8 @@ async function renderAdminAiLessonStudio(hostEl) {
   $('#alsOpenPublishedLessonBtn', hostEl)?.addEventListener('click', () => {
     const lid = adminAiLessonState.lastPublishedLesson?.id;
     if (!lid) return;
-    if (typeof openLessonReader === 'function') {
-      openLessonReader(lid);
+    if (typeof openLessonDetail === 'function') {
+      openLessonDetail(lid);
     } else {
       state.selectedLessonId = lid;
       navigate('lesson-reader');
@@ -4311,22 +4373,33 @@ async function renderAdminAiLessonStudio(hostEl) {
       return;
     }
 
+    // Persist admin edits onto the draft so a failed publish re-render never wipes them
+    base.title = title;
+    base.subtopic = subtopic || base.subtopic;
+    base.reference = reference || base.reference;
+    base.readMinutes = readMinutes;
+    base.summary = summary;
+    base.firstStep = firstStep;
+    base.bestTreatment = bestTreatment;
+    base.pearls = pearls;
+    base.trap = trap;
+
     adminAiLessonState.publishing = true;
     renderAdminAiLessonStudio(hostEl);
     try {
       const payload = {
         subjectId: base.subjectId,
-        subtopic: subtopic || base.subtopic,
-        title,
-        readMinutes,
+        subtopic: base.subtopic,
+        title: base.title,
+        readMinutes: base.readMinutes,
         cycle54Update: adminAiLessonState.cycle54Update,
         isVip: adminAiLessonState.isVip,
-        reference: reference || base.reference,
-        summary,
-        firstStep,
-        bestTreatment,
-        pearls,
-        trap,
+        reference: base.reference,
+        summary: base.summary,
+        firstStep: base.firstStep,
+        bestTreatment: base.bestTreatment,
+        pearls: base.pearls,
+        trap: base.trap,
         ddxTable: keepDdx ? base.ddxTable : null,
         linkedQuestionIds: base.linkedQuestionIds || [],
         conceptIds: base.conceptIds

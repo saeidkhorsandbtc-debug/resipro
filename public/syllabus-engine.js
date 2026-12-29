@@ -7,7 +7,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const SYLLABUS_ASSET_URL = '/assets/aistudio/syllabus_cycle54_58ed0ca4.json';
+  const SYLLABUS_ASSET_URL = '/assets/syllabus/syllabus_cycle54.json';
   const CONCEPT_ID_REGEX = /^[A-Z]+-[A-Z]+-\d{3}$/;
   const REVIEW_CONFIDENCE_THRESHOLD = 0.85;
 
@@ -112,13 +112,13 @@
   function getRoutedSubjectCodes(subjectId, subjectCode) {
     if (subjectCode) {
       const upper = String(subjectCode).trim().toUpperCase();
-      if (SUBJECT_CODE_TO_DB_ID[upper]) return [upper];
+      if (Object.prototype.hasOwnProperty.call(SUBJECT_CODE_TO_DB_ID, upper)) return [upper];
     }
     if (subjectId) {
       const key = String(subjectId).trim().toLowerCase();
-      if (DB_ID_TO_SUBJECT_CODES[key]) return [...DB_ID_TO_SUBJECT_CODES[key]];
+      if (Object.prototype.hasOwnProperty.call(DB_ID_TO_SUBJECT_CODES, key)) return [...DB_ID_TO_SUBJECT_CODES[key]];
       const upper = key.toUpperCase();
-      if (SUBJECT_CODE_TO_DB_ID[upper]) return [upper];
+      if (Object.prototype.hasOwnProperty.call(SUBJECT_CODE_TO_DB_ID, upper)) return [upper];
     }
     return Object.keys(SUBJECT_CODE_TO_DB_ID);
   }

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const MedIcons = require('./icons.js');
+const MedIcons = require('../public/icons.js');
 
 const REQUIRED_UI_ICONS = [
   'brand-ecg', 'home', 'lessons', 'quiz', 'analytics', 'profile',

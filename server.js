@@ -14,11 +14,12 @@ const {
   resolveFrontendPaths,
   resolveListenConfig,
   resolveJwtSecret,
+  resolveBaseUrl,
   getPaymentConfig,
   safeSecretEqual
 } = require('./lib/server-runtime');
 
-const { query, withTransaction } = require('./db/pool');
+const { query, withTransaction, getDbMode } = require('./db/pool');
 const { initDatabase, getTehranDateString, getServerSyllabusIndex } = require('./db/schema');
 const { computeStemHash } = require('./data/seed');
 const {
@@ -113,20 +114,29 @@ const app = express();
 app.set('trust proxy', 1);
 
 const FRONTEND_PATHS = resolveFrontendPaths(__dirname);
-const { secret: JWT_SECRET, ephemeral: JWT_SECRET_EPHEMERAL } = resolveJwtSecret(process.env);
+const { secret: JWT_SECRET, ephemeral: JWT_SECRET_EPHEMERAL, weak: JWT_SECRET_WEAK } = resolveJwtSecret(process.env);
 if (JWT_SECRET_EPHEMERAL) {
   console.warn('⚠️ JWT_SECRET is not set in environment; using an ephemeral signing key for this process.');
+} else if (JWT_SECRET_WEAK) {
+  console.warn('⚠️ JWT_SECRET is shorter than 32 bytes; use a strong secret (>=32 bytes) before production.');
 }
+
+// Precomputed dummy bcrypt hash to equalize login response time when user is not found
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync(crypto.randomBytes(32).toString('hex'), 10);
 
 function getAdminMasterCode() {
   return String(process.env.ADMIN_MASTER_CODE || '').trim();
 }
 
-function getAdminPhones() {
-  return String(process.env.ADMIN_PHONES || '')
-    .split(',')
-    .map(s => normalizePhone(s))
-    .filter(Boolean);
+function auditLog(action, req, details = {}) {
+  console.info('[AUDIT]', JSON.stringify({
+    ts: new Date().toISOString(),
+    action,
+    actorId: req?.user?.id || null,
+    actorRole: req?.user?.role || null,
+    ip: req?.ip || null,
+    ...details
+  }));
 }
 
 function isDemoModeEnabled() {
@@ -334,16 +344,36 @@ async function getUserStats(userId) {
 }
 
 // ================= Middleware =================
+const isProduction = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
 app.use(helmet({
-  contentSecurityPolicy: false,
-  crossOriginEmbedderPolicy: false
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      fontSrc: ["'self'", 'data:'],
+      imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+      mediaSrc: ["'self'", 'blob:', 'data:'],
+      connectSrc: ["'self'"],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      frameAncestors: ["'none'"],
+      workerSrc: ["'self'", 'blob:'],
+      upgradeInsecureRequests: null
+    }
+  },
+  crossOriginEmbedderPolicy: false,
 }));
 app.use(compression());
 const allowedCorsOrigins = String(process.env.CORS_ORIGIN || '')
   .split(',')
   .map(o => o.trim())
   .filter(Boolean);
-app.use(cors(allowedCorsOrigins.length > 0 ? { origin: allowedCorsOrigins } : undefined));
+app.use(cors(
+  allowedCorsOrigins.length > 0
+    ? { origin: allowedCorsOrigins }
+    : (isProduction ? { origin: false } : undefined)
+));
 app.use(express.json({ limit: '10mb' }));
 
 const authLimiter = rateLimit({
@@ -368,6 +398,14 @@ const mnemonicLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'تعداد درخواست‌های سرواژه‌ساز هوشمند در دقیقه به سقف رسید. لطفاً چند لحظه بعد تلاش کنید.' }
+});
+
+const audioLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 6,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'تعداد درخواست‌های تبدیل صدا به متن در دقیقه به سقف رسید. لطفاً چند لحظه بعد تلاش کنید.' }
 });
 
 const adminBatchLimiter = rateLimit({
@@ -395,7 +433,7 @@ async function optionalAuth(req, res, next) {
     return next();
   }
   try {
-    const payload = jwt.verify(token, JWT_SECRET);
+    const payload = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
     const { rows } = await query('SELECT * FROM users WHERE id = $1', [payload.id]);
     if (rows[0]) {
       req.user = rows[0];
@@ -435,10 +473,23 @@ function requireAdmin(req, res, next) {
 app.get('/api/health', async (req, res) => {
   try {
     await query('SELECT 1');
+    const dbMode = getDbMode();
     const payCfg = getPaymentConfig(process.env);
-    res.json({ status: 'ok', version: '2.0.0', db: 'connected', paymentMode: payCfg.mode });
+    const hasDatabaseUrl = Boolean(String(process.env.DATABASE_URL || '').trim());
+    const isProd = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+    if ((hasDatabaseUrl || isProd) && dbMode !== 'postgres') {
+      return res.status(503).json({
+        ok: false,
+        status: 'degraded',
+        db: 'degraded',
+        dbMode,
+        paymentMode: payCfg.mode
+      });
+    }
+    res.json({ ok: true, status: 'ok', version: '2.0.0', db: 'connected', dbMode, paymentMode: payCfg.mode });
   } catch (err) {
-    res.status(503).json({ status: 'error', db: 'disconnected', message: err.message });
+    console.error('Health check failed:', err.message);
+    res.status(503).json({ ok: false, status: 'error', db: 'disconnected', dbMode: getDbMode() });
   }
 });
 
@@ -460,6 +511,8 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
       return res.status(400).json({ error: 'رمز عبور باید بین ۶ تا ۱۰۰ کاراکتر باشد.' });
     }
 
+    const passwordHash = await bcrypt.hash(password, 10);
+
     const result = await withTransaction(async (client) => {
       const existing = await client.query('SELECT id FROM users WHERE phone = $1', [phone]);
       if (existing.rows.length > 0) {
@@ -468,29 +521,36 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
         throw err;
       }
 
-      let role = getAdminPhones().includes(phone) ? 'admin' : 'user';
+      // Public registration MUST always start as 'user' with no VIP (never auto-promote via ADMIN_PHONES)
+      let role = 'user';
       let adminGrantedByCode = false;
+      let usedMasterCode = false;
+      let usedInviteCode = null;
 
       if (adminCode) {
         const masterCode = getAdminMasterCode();
         const isMaster = safeSecretEqual(adminCode, masterCode);
-        const codeRes = await client.query(
-          `UPDATE admin_codes SET used_count = used_count + 1
-           WHERE code = $1 AND active = TRUE AND used_count < max_uses
-           RETURNING code`,
-          [adminCode]
-        );
-        if (codeRes.rows.length === 0 && !isMaster) {
-          const err = new Error('کد فعال‌سازی ادمین نامعتبر یا منقضی شده است.');
-          err.status = 400;
-          throw err;
+        if (!isMaster) {
+          const codeRes = await client.query(
+            `UPDATE admin_codes SET used_count = used_count + 1
+             WHERE UPPER(code) = $1 AND active = TRUE AND used_count < max_uses
+             RETURNING code`,
+            [adminCode.toUpperCase()]
+          );
+          if (codeRes.rows.length === 0) {
+            const err = new Error('کد فعال‌سازی ادمین نامعتبر یا منقضی شده است.');
+            err.status = 400;
+            throw err;
+          }
+          usedInviteCode = codeRes.rows[0].code;
+        } else {
+          usedMasterCode = true;
         }
         role = 'admin';
         adminGrantedByCode = true;
       }
 
       const id = 'u-' + crypto.randomBytes(6).toString('hex');
-      const passwordHash = bcrypt.hashSync(password, 10);
       const vipUntil = role === 'admin' ? new Date(Date.now() + 365 * 86400000).toISOString() : null;
       const today = getTehranDateString();
 
@@ -500,8 +560,16 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
          RETURNING *`,
         [id, name, phone, passwordHash, role, vipUntil, today]
       );
-      return { user: rows[0], adminGrantedByCode };
+      return { user: rows[0], adminGrantedByCode, usedMasterCode, usedInviteCode };
     });
+
+    if (result.adminGrantedByCode) {
+      auditLog('admin_promoted_register', req, {
+        targetUserId: result.user.id,
+        viaMaster: result.usedMasterCode,
+        inviteCode: result.usedInviteCode
+      });
+    }
 
     const token = signToken(result.user);
     res.status(201).json({
@@ -513,7 +581,7 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
         : 'ثبت‌نام با موفقیت انجام شد!'
     });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در ثبت‌نام.' });
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'خطا در ثبت‌نام.' });
   }
 });
 
@@ -524,7 +592,9 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
 
     const { rows } = await query('SELECT * FROM users WHERE phone = $1', [phone]);
     const user = rows[0];
-    if (!user || !bcrypt.compareSync(password, user.password_hash)) {
+    const hashToCompare = user ? user.password_hash : DUMMY_PASSWORD_HASH;
+    const passwordMatches = await bcrypt.compare(password, hashToCompare);
+    if (!user || !passwordMatches) {
       return res.status(401).json({ error: 'شماره موبایل یا رمز عبور نادرست است.' });
     }
 
@@ -565,19 +635,23 @@ app.post('/api/auth/unlock-admin', authLimiter, requireAuth, async (req, res) =>
       });
     }
 
-    const updatedUser = await withTransaction(async (client) => {
+    const { updatedUser, usedMasterCode, usedInviteCode } = await withTransaction(async (client) => {
       const masterCode = getAdminMasterCode();
       const isMaster = safeSecretEqual(code, masterCode);
-      const codeRes = await client.query(
-        `UPDATE admin_codes SET used_count = used_count + 1
-         WHERE code = $1 AND active = TRUE AND used_count < max_uses
-         RETURNING code`,
-        [code]
-      );
-      if (codeRes.rows.length === 0 && !isMaster) {
-        const err = new Error('کد وارد شده نامعتبر یا ظرفیت استفاده از آن تکمیل شده است.');
-        err.status = 403;
-        throw err;
+      let inviteCode = null;
+      if (!isMaster) {
+        const codeRes = await client.query(
+          `UPDATE admin_codes SET used_count = used_count + 1
+           WHERE UPPER(code) = $1 AND active = TRUE AND used_count < max_uses
+           RETURNING code`,
+          [code.toUpperCase()]
+        );
+        if (codeRes.rows.length === 0) {
+          const err = new Error('کد وارد شده نامعتبر یا ظرفیت استفاده از آن تکمیل شده است.');
+          err.status = 403;
+          throw err;
+        }
+        inviteCode = codeRes.rows[0].code;
       }
 
       const nextVip = isUserVip(req.user)
@@ -588,7 +662,13 @@ app.post('/api/auth/unlock-admin', authLimiter, requireAuth, async (req, res) =>
         `UPDATE users SET role = 'admin', vip_until = $1 WHERE id = $2 RETURNING *`,
         [nextVip, req.user.id]
       );
-      return rows[0];
+      return { updatedUser: rows[0], usedMasterCode: isMaster, usedInviteCode: inviteCode };
+    });
+
+    auditLog('admin_promoted_unlock', req, {
+      targetUserId: updatedUser.id,
+      viaMaster: usedMasterCode,
+      inviteCode: usedInviteCode
     });
 
     res.json({
@@ -597,7 +677,7 @@ app.post('/api/auth/unlock-admin', authLimiter, requireAuth, async (req, res) =>
       message: 'کد تایید شد! پنل فرماندهی و مدیریت برای حساب شما باز شد.'
     });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در تایید کد.' });
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'خطا در تایید کد.' });
   }
 });
 
@@ -1458,6 +1538,9 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
             VALUES ($1, $2, TRUE, NOW(), NOW() + INTERVAL '12 hours')
             ON CONFLICT (user_id, question_id) DO UPDATE SET
               is_blank = TRUE,
+              answered_at = NULL,
+              is_correct = NULL,
+              selected_index = NULL,
               last_reviewed_at = NOW(),
               next_review_at = COALESCE(user_question_progress.next_review_at, NOW() + INTERVAL '12 hours')
           `, [req.user.id, bItem.qId]);
@@ -2012,8 +2095,64 @@ async function loadAiConfig() {
   }
 }
 
+function checkAiUserAccess(user, runtime, featureLabel = 'سرویس هوش مصنوعی') {
+  if (user?.role === 'admin') return { allowed: true };
+  const vip = isUserVip(user);
+  if (runtime.userAccess === 'admin_only') {
+    return {
+      allowed: false,
+      status: 403,
+      error: `${featureLabel} در حال حاضر فقط برای مدیران سیستم فعال است.`
+    };
+  }
+  if (runtime.userAccess === 'vip' && !vip) {
+    return {
+      allowed: false,
+      status: 403,
+      vipRequired: true,
+      error: `${featureLabel} ویژه مشترکین VIP است.`
+    };
+  }
+  return { allowed: true };
+}
+
+async function reserveAiQuota(userId, limit, usageDate = getTehranDateString()) {
+  const safeLimit = Math.max(1, Number(limit) || 1);
+  const { rows } = await query(
+    `INSERT INTO user_ai_usage (user_id, usage_date, generations_count, updated_at)
+     VALUES ($1, $2, 1, NOW())
+     ON CONFLICT (user_id, usage_date)
+     DO UPDATE SET
+       generations_count = user_ai_usage.generations_count + 1,
+       updated_at = NOW()
+     WHERE user_ai_usage.generations_count < $3
+     RETURNING generations_count`,
+    [userId, usageDate, safeLimit]
+  );
+  if (rows.length === 0) {
+    return { reserved: false, usageDate };
+  }
+  return { reserved: true, usedCount: rows[0].generations_count, usageDate };
+}
+
+async function releaseAiQuota(userId, usageDate) {
+  if (!userId || !usageDate) return;
+  try {
+    await query(
+      `UPDATE user_ai_usage
+       SET generations_count = GREATEST(generations_count - 1, 0), updated_at = NOW()
+       WHERE user_id = $1 AND usage_date = $2`,
+      [userId, usageDate]
+    );
+  } catch (err) {
+    console.warn('Failed to release AI quota slot:', err.message);
+  }
+}
+
 // ================= AI Clinical Tutor (Auth + VIP Protected + @google/genai / Admin Manual API) =================
 app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
+  let quotaReserved = false;
+  let quotaDate = null;
   try {
     const { questionId, lessonId } = req.body;
     const prompt = String(req.body.prompt || '').trim();
@@ -2021,12 +2160,20 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'سوال بالینی خود را بین ۲ تا ۱۰۰۰ کاراکتر وارد کنید.' });
     }
 
+    const aiConfig = await loadAiConfig();
+    const runtime = getAiRuntimeStatus(aiConfig);
+    const isAdmin = req.user.role === 'admin';
+    const access = checkAiUserAccess(req.user, runtime, 'استاد هوشمند');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: access.vipRequired });
+    }
+
     const vip = isUserVip(req.user);
     let question = null;
     let lesson = null;
 
     if (questionId) {
-      const r = await query('SELECT * FROM questions WHERE id = $1', [String(questionId)]);
+      const r = await query(`SELECT * FROM questions WHERE id = $1 AND status = 'published'`, [String(questionId)]);
       question = r.rows[0] || null;
       if (question && question.is_vip && !vip) {
         return res.status(403).json({ error: 'استاد هوشمند برای سوالات VIP فقط برای مشترکین ویژه فعال است.', vipRequired: true });
@@ -2040,13 +2187,23 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
       }
     }
 
+    if (!isAdmin) {
+      const slot = await reserveAiQuota(req.user.id, runtime.dailyUserQuota);
+      if (!slot.reserved) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت استفاده از هوش مصنوعی) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+      quotaReserved = true;
+      quotaDate = slot.usageDate;
+    }
+
     const contextText = question
       ? `سوال دستیاری: ${question.stem}\nگزینه‌ها: ${(question.options || []).join(' | ')}\nپاسخ صحیح: ${(question.options || [])[question.correct_index]}\nمنبع: ${question.reference}\nتوضیح: ${question.explanation}`
       : lesson
         ? `درسنامه: ${lesson.title}\nمنبع: ${lesson.reference}\nاولین اقدام: ${lesson.first_step || ''}\nدرمان: ${lesson.best_treatment || ''}\nتله طراح: ${lesson.trap || ''}\nنکات: ${(lesson.pearls || []).join(' - ')}`
         : 'آزمون دستیاری پزشکی ایران دوره ۵۴';
 
-    const aiConfig = await loadAiConfig();
     const { text, engineInfo } = await generateTextWithAi({
       config: aiConfig,
       systemInstruction: 'تو استاد برتر آزمون دستیاری پزشکی ایران (دوره ۵۴ - رفرنس‌های هریسون ۲۲، لارنس ۷، امینوف ۱۱، نلسون ۹، بکمن ۹) هستی. کوتاه، دقیق، بالینی و به فارسی روان پاسخ بده.',
@@ -2055,12 +2212,15 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
     });
     res.json({ reply: text, source: engineInfo.mode === 'manual' ? 'manual-api' : 'gemini', model: engineInfo.model });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در پردازش سوال بالینی.' });
+    if (quotaReserved) await releaseAiQuota(req.user.id, quotaDate);
+    res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'خطا در پردازش سوال بالینی.' });
   }
 });
 
 // ================= Smart Acronym & Mnemonic Generator (سرواژه‌ساز هوشمند) =================
-app.post('/api/mnemonic', mnemonicLimiter, optionalAuth, async (req, res) => {
+app.post('/api/mnemonic', mnemonicLimiter, requireAuth, async (req, res) => {
+  let quotaReserved = false;
+  let quotaDate = null;
   try {
     const items = req.body.items ?? req.body.text ?? '';
     const language = req.body.language === 'en' ? 'en' : 'fa';
@@ -2074,6 +2234,24 @@ app.post('/api/mnemonic', mnemonicLimiter, optionalAuth, async (req, res) => {
       : [];
 
     const aiConfig = await loadAiConfig();
+    const runtime = getAiRuntimeStatus(aiConfig);
+    const isAdmin = req.user.role === 'admin';
+    const access = checkAiUserAccess(req.user, runtime, 'سرواژه‌ساز هوشمند');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: access.vipRequired });
+    }
+
+    if (!isAdmin) {
+      const slot = await reserveAiQuota(req.user.id, runtime.dailyUserQuota);
+      if (!slot.reserved) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت استفاده از هوش مصنوعی) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+      quotaReserved = true;
+      quotaDate = slot.usageDate;
+    }
+
     const result = await generateMnemonics({
       config: aiConfig,
       items,
@@ -2094,13 +2272,16 @@ app.post('/api/mnemonic', mnemonicLimiter, optionalAuth, async (req, res) => {
       model: result.engineInfo?.model || 'gemini'
     });
   } catch (err) {
+    if (quotaReserved) await releaseAiQuota(req.user.id, quotaDate);
     res.status(err.status || 500).json({
-      error: err.message || 'خطا در تولید سرواژه هوشمند. لطفاً دوباره تلاش کنید.'
+      error: err.status && err.status < 500 ? err.message : 'خطا در تولید سرواژه هوشمند. لطفاً دوباره تلاش کنید.'
     });
   }
 });
 
-app.post('/api/mnemonic/parse-speech', mnemonicLimiter, optionalAuth, async (req, res) => {
+app.post('/api/mnemonic/parse-speech', mnemonicLimiter, requireAuth, async (req, res) => {
+  let quotaReserved = false;
+  let quotaDate = null;
   try {
     const transcript = String(req.body.transcript || '').trim();
     const language = req.body.language === 'en' ? 'en' : 'fa';
@@ -2109,6 +2290,24 @@ app.post('/api/mnemonic/parse-speech', mnemonicLimiter, optionalAuth, async (req
     }
 
     const aiConfig = await loadAiConfig();
+    const runtime = getAiRuntimeStatus(aiConfig);
+    const isAdmin = req.user.role === 'admin';
+    const access = checkAiUserAccess(req.user, runtime, 'مرتب‌سازی هوشمند گفتار');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: access.vipRequired });
+    }
+
+    if (!isAdmin) {
+      const slot = await reserveAiQuota(req.user.id, runtime.dailyUserQuota);
+      if (!slot.reserved) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت استفاده از هوش مصنوعی) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+      quotaReserved = true;
+      quotaDate = slot.usageDate;
+    }
+
     const result = await parseSpeechTranscriptToSteps({
       config: aiConfig,
       transcript,
@@ -2122,13 +2321,16 @@ app.post('/api/mnemonic/parse-speech', mnemonicLimiter, optionalAuth, async (req
       source: result.engineInfo?.mode === 'manual' ? 'manual-api' : 'gemini'
     });
   } catch (err) {
+    if (quotaReserved) await releaseAiQuota(req.user.id, quotaDate);
     res.status(err.status || 500).json({
-      error: err.message || 'خطا در مرتب‌سازی هوشمند گفتار.'
+      error: err.status && err.status < 500 ? err.message : 'خطا در مرتب‌سازی هوشمند گفتار.'
     });
   }
 });
 
-app.post('/api/mnemonic/transcribe-audio', mnemonicLimiter, optionalAuth, async (req, res) => {
+app.post('/api/mnemonic/transcribe-audio', audioLimiter, requireAuth, async (req, res) => {
+  let quotaReserved = false;
+  let quotaDate = null;
   try {
     const audioBase64 = String(req.body.audioBase64 || '').trim();
     const mimeType = String(req.body.mimeType || 'audio/webm').trim();
@@ -2139,6 +2341,24 @@ app.post('/api/mnemonic/transcribe-audio', mnemonicLimiter, optionalAuth, async 
     }
 
     const aiConfig = await loadAiConfig();
+    const runtime = getAiRuntimeStatus(aiConfig);
+    const isAdmin = req.user.role === 'admin';
+    const access = checkAiUserAccess(req.user, runtime, 'تبدیل صدا به متن هوشمند');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: access.vipRequired });
+    }
+
+    if (!isAdmin) {
+      const slot = await reserveAiQuota(req.user.id, runtime.dailyUserQuota);
+      if (!slot.reserved) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت استفاده از هوش مصنوعی) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+      quotaReserved = true;
+      quotaDate = slot.usageDate;
+    }
+
     const result = await transcribeAudioToSteps({
       config: aiConfig,
       audioBase64,
@@ -2154,8 +2374,9 @@ app.post('/api/mnemonic/transcribe-audio', mnemonicLimiter, optionalAuth, async 
       source: 'gemini-audio'
     });
   } catch (err) {
+    if (quotaReserved) await releaseAiQuota(req.user.id, quotaDate);
     res.status(err.status || 500).json({
-      error: err.message || 'خطا در تبدیل صدا به متن مراحل.'
+      error: err.status && err.status < 500 ? err.message : 'خطا در تبدیل صدا به متن مراحل.'
     });
   }
 });
@@ -2200,33 +2421,17 @@ app.get('/api/ai/status', requireAuth, async (req, res) => {
 });
 
 app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) => {
+  let quotaReserved = false;
+  let quotaDate = null;
   try {
     const aiConfig = await loadAiConfig();
     const runtime = getAiRuntimeStatus(aiConfig);
     const isAdmin = req.user.role === 'admin';
     const vip = isUserVip(req.user);
 
-    if (!isAdmin) {
-      if (runtime.userAccess === 'admin_only') {
-        return res.status(403).json({ error: 'موتور سوال‌سازی هوشمند در حال حاضر فقط برای مدیران سیستم فعال است.' });
-      }
-      if (runtime.userAccess === 'vip' && !vip) {
-        return res.status(403).json({ error: 'استفاده از موتور سوال‌سازی هوشمند ویژه مشترکین VIP است.', vipRequired: true });
-      }
-    }
-
-    const today = getTehranDateString();
-    if (!isAdmin) {
-      const usageRes = await query(
-        'SELECT generations_count FROM user_ai_usage WHERE user_id = $1 AND usage_date = $2',
-        [req.user.id, today]
-      );
-      const usedToday = usageRes.rows[0]?.generations_count || 0;
-      if (usedToday >= runtime.dailyUserQuota) {
-        return res.status(429).json({
-          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت تولید سوال) به پایان رسیده است. فردا دوباره تلاش کنید.`
-        });
-      }
+    const access = checkAiUserAccess(req.user, runtime, 'موتور سوال‌سازی هوشمند');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: access.vipRequired });
     }
 
     const lessonId = String(req.body.lessonId || '').trim();
@@ -2241,6 +2446,17 @@ app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) 
     }
     if (lesson.is_vip && !vip && !isAdmin) {
       return res.status(403).json({ error: 'این درسنامه ویژه مشترکین VIP است.', vipRequired: true });
+    }
+
+    if (!isAdmin) {
+      const slot = await reserveAiQuota(req.user.id, runtime.dailyUserQuota);
+      if (!slot.reserved) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت تولید سوال) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+      quotaReserved = true;
+      quotaDate = slot.usageDate;
     }
 
     const maxAllowedCount = isAdmin ? 10 : 5;
@@ -2279,15 +2495,6 @@ app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) 
       style
     });
 
-    // Record daily usage after successful generation
-    await query(
-      `INSERT INTO user_ai_usage (user_id, usage_date, generations_count, updated_at)
-       VALUES ($1, $2, 1, NOW())
-       ON CONFLICT (user_id, usage_date)
-       DO UPDATE SET generations_count = user_ai_usage.generations_count + 1, updated_at = NOW()`,
-      [req.user.id, today]
-    );
-
     res.json({
       lesson: {
         id: lesson.id,
@@ -2302,7 +2509,8 @@ app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) 
       engineInfo: isAdmin ? result.engineInfo : { mode: 'managed' }
     });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در تولید سوالات هوشمند.' });
+    if (quotaReserved) await releaseAiQuota(req.user.id, quotaDate);
+    res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'خطا در تولید سوالات هوشمند.' });
   }
 });
 
@@ -2386,33 +2594,16 @@ app.post('/api/admin/ai/save-generated', requireAdmin, async (req, res) => {
 
 // ================= AI Clinical Study Capsule Generator (Cycle 54 — 1406) =================
 app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) => {
+  let quotaReserved = false;
+  let quotaDate = null;
   try {
     const aiConfig = await loadAiConfig();
     const runtime = getAiRuntimeStatus(aiConfig);
     const isAdmin = req.user.role === 'admin';
-    const vip = isUserVip(req.user);
 
-    if (!isAdmin) {
-      if (runtime.userAccess === 'admin_only') {
-        return res.status(403).json({ error: 'تولید هوشمند کپسول درسی در حال حاضر فقط برای مدیران سیستم فعال است.' });
-      }
-      if (runtime.userAccess === 'vip' && !vip) {
-        return res.status(403).json({ error: 'تولید هوشمند کپسول درسی ویژه مشترکین VIP است.', vipRequired: true });
-      }
-    }
-
-    const today = getTehranDateString();
-    if (!isAdmin) {
-      const usageRes = await query(
-        'SELECT generations_count FROM user_ai_usage WHERE user_id = $1 AND usage_date = $2',
-        [req.user.id, today]
-      );
-      const usedToday = usageRes.rows[0]?.generations_count || 0;
-      if (usedToday >= runtime.dailyUserQuota) {
-        return res.status(429).json({
-          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت تولید هوشمند) به پایان رسیده است. فردا دوباره تلاش کنید.`
-        });
-      }
+    const access = checkAiUserAccess(req.user, runtime, 'تولید هوشمند کپسول درسی');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: access.vipRequired });
     }
 
     const subjectId = String(req.body.subjectId || '').trim();
@@ -2437,6 +2628,17 @@ app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) =>
     const subjectRow = subjRes.rows[0];
     if (!subjectRow) {
       return res.status(400).json({ error: 'کد درس انتخاب‌شده معتبر نیست.' });
+    }
+
+    if (!isAdmin) {
+      const slot = await reserveAiQuota(req.user.id, runtime.dailyUserQuota);
+      if (!slot.reserved) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت تولید هوشمند) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+      quotaReserved = true;
+      quotaDate = slot.usageDate;
     }
 
     let candidateQuestions = [];
@@ -2464,14 +2666,6 @@ app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) =>
       candidateQuestions
     });
 
-    await query(
-      `INSERT INTO user_ai_usage (user_id, usage_date, generations_count, updated_at)
-       VALUES ($1, $2, 1, NOW())
-       ON CONFLICT (user_id, usage_date)
-       DO UPDATE SET generations_count = user_ai_usage.generations_count + 1, updated_at = NOW()`,
-      [req.user.id, today]
-    );
-
     res.json({
       capsule: result.capsule,
       rawJson: result.rawJson,
@@ -2480,7 +2674,8 @@ app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) =>
       engineInfo: isAdmin ? result.engineInfo : { mode: 'managed' }
     });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در تولید کپسول درسی بالینی.' });
+    if (quotaReserved) await releaseAiQuota(req.user.id, quotaDate);
+    res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'خطا در تولید کپسول درسی بالینی.' });
   }
 });
 
@@ -2672,11 +2867,11 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
     }
 
     const finalAmountToman = Math.max(0, Math.round((plan.price * (100 - discountPercent)) / 100));
-    const orderId = 'ORD-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+    const orderId = 'RP-' + crypto.randomBytes(16).toString('hex').toUpperCase();
 
     // حالت تخفیف ۱۰۰٪ (رایگان) — فعال‌سازی آنی بدون ارسال مبلغ صفر به درگاه
     if (finalAmountToman === 0) {
-      const refId = 'FREE-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+      const refId = 'FREE-' + crypto.randomBytes(8).toString('hex').toUpperCase();
       const updatedUser = await withTransaction(async (client) => {
         await client.query(`
           INSERT INTO payments (id, user_id, user_name, user_phone, plan_id, plan_title, days, original_price, discount_percent, coupon_code, amount_toman, gateway, status, ref_id, paid_at)
@@ -2694,19 +2889,27 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
     }
 
     const payCfg = getPaymentConfig(process.env);
+    let baseUrl = null;
+    if (payCfg.mode === 'zibal' || payCfg.mode === 'zarinpal') {
+      if (payCfg.mode === 'zibal' && !payCfg.zibalMerchant) {
+        return res.status(503).json({ error: 'درگاه زیبال پیکربندی نشده است (ZIBAL_MERCHANT).' });
+      }
+      if (payCfg.mode === 'zarinpal' && !payCfg.zarinpalMerchant) {
+        return res.status(503).json({ error: 'درگاه زرین‌پال پیکربندی نشده است (ZARINPAL_MERCHANT).' });
+      }
+      baseUrl = resolveBaseUrl(process.env);
+      if (!baseUrl) {
+        return res.status(503).json({ error: 'نشانی بازگشت پرداخت (BASE_URL) به‌درستی پیکربندی نشده است.' });
+      }
+    }
 
     await query(`
       INSERT INTO payments (id, user_id, user_name, user_phone, plan_id, plan_title, days, original_price, discount_percent, coupon_code, amount_toman, gateway, status)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending')
     `, [orderId, req.user.id, req.user.name, req.user.phone, plan.id, plan.title, plan.days, plan.price, discountPercent, appliedCoupon, finalAmountToman, payCfg.mode]);
 
-    const baseUrl = String(process.env.BASE_URL || `${req.protocol}://${req.get('host')}`).trim().replace(/\/+$/, '');
-
     // درگاه واقعی زیبال (Zibal)
     if (payCfg.mode === 'zibal') {
-      if (!payCfg.zibalMerchant) {
-        return res.status(503).json({ error: 'درگاه زیبال پیکربندی نشده است (ZIBAL_MERCHANT).' });
-      }
       try {
         const zResp = await fetchWithTimeout('https://gateway.zibal.ir/v1/request', {
           method: 'POST',
@@ -2714,7 +2917,7 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
           body: JSON.stringify({
             merchant: payCfg.zibalMerchant,
             amount: finalAmountToman * 10,
-            callbackUrl: `${baseUrl}/api/payment/callback/zibal?orderId=${orderId}`,
+            callbackUrl: `${baseUrl}/api/payment/callback/zibal?orderId=${encodeURIComponent(orderId)}`,
             orderId,
             description: `خرید ${plan.title} - رزیدنت‌پرو`
           })
@@ -2729,17 +2932,18 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
             paymentUrl: `https://gateway.zibal.ir/start/${zData.trackId}`
           });
         }
-        return res.status(502).json({ error: 'خطا در اتصال به درگاه زیبال: ' + (zData.message || zData.result) });
+        await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]).catch(() => {});
+        console.error('Zibal request rejected:', zData.result, zData.message);
+        return res.status(502).json({ error: 'خطا در اتصال به درگاه زیبال.' });
       } catch (e) {
-        return res.status(502).json({ error: 'عدم دسترسی به سرور زیبال: ' + e.message });
+        await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]).catch(() => {});
+        console.error('Zibal request error:', e.message);
+        return res.status(502).json({ error: 'عدم دسترسی به سرور زیبال.' });
       }
     }
 
     // درگاه واقعی زرین‌پال (Zarinpal v4 + پشتیبانی از ZARINPAL_SANDBOX)
     if (payCfg.mode === 'zarinpal') {
-      if (!payCfg.zarinpalMerchant) {
-        return res.status(503).json({ error: 'درگاه زرین‌پال پیکربندی نشده است (ZARINPAL_MERCHANT).' });
-      }
       try {
         const zpResp = await fetchWithTimeout(payCfg.zarinpalRequestUrl, {
           method: 'POST',
@@ -2747,7 +2951,7 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
           body: JSON.stringify({
             merchant_id: payCfg.zarinpalMerchant,
             amount: finalAmountToman * 10,
-            callback_url: `${baseUrl}/api/payment/callback/zarinpal?orderId=${orderId}`,
+            callback_url: `${baseUrl}/api/payment/callback/zarinpal?orderId=${encodeURIComponent(orderId)}`,
             description: `خرید ${plan.title} - رزیدنت‌پرو`
           })
         }, 15000);
@@ -2761,9 +2965,13 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
             paymentUrl: `${payCfg.zarinpalStartPayBase}/${zpData.data.authority}`
           });
         }
+        await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]).catch(() => {});
+        console.error('Zarinpal request rejected:', zpData?.data?.code || zpData?.errors);
         return res.status(502).json({ error: 'خطا در اتصال به درگاه زرین‌پال.' });
       } catch (e) {
-        return res.status(502).json({ error: 'عدم دسترسی به زرین‌پال: ' + e.message });
+        await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]).catch(() => {});
+        console.error('Zarinpal request error:', e.message);
+        return res.status(502).json({ error: 'عدم دسترسی به زرین‌پال.' });
       }
     }
 
@@ -2809,7 +3017,7 @@ app.post('/api/payment/sandbox-complete', paymentLimiter, requireAuth, async (re
         return { cancelled: true };
       }
 
-      const refId = 'SBX-' + Math.floor(10000000 + Math.random() * 90000000);
+      const refId = 'SBX-' + crypto.randomBytes(6).toString('hex').toUpperCase();
       await client.query(
         `UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW() WHERE id = $2`,
         [refId, payment.id]
@@ -2826,104 +3034,199 @@ app.post('/api/payment/sandbox-complete', paymentLimiter, requireAuth, async (re
       message: `اشتراک ${tx.planTitle} با موفقیت فعال شد!`
     });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در تکمیل پرداخت.' });
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'خطا در تکمیل پرداخت.' });
   }
 });
 
-// Callback زیبال (با قفل تراکنش، چک مبلغ و جلوگیری از شارژ تکراری)
-app.get('/api/payment/callback/zibal', async (req, res) => {
-  const { orderId, trackId, success } = req.query;
-  if (!orderId || String(success) !== '1') {
-    if (orderId) await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [String(orderId)]).catch(() => {});
-    return res.redirect('/?payment=failed');
-  }
+// Callback زیبال (Fail-closed، قفل تراکنش، چک مبلغ و شناسه سفارش، محافظت در برابر خطای موقت شبکه)
+app.get('/api/payment/callback/zibal', paymentLimiter, async (req, res) => {
+  const orderId = String(req.query.orderId || '').trim();
+  const trackIdStr = String(req.query.trackId || '').trim();
+  const successStr = String(req.query.success || '').trim();
+
+  if (!orderId) return res.redirect('/?payment=failed');
 
   try {
-    const pCheck = await query('SELECT * FROM payments WHERE id = $1', [String(orderId)]);
+    const pCheck = await query('SELECT * FROM payments WHERE id = $1', [orderId]);
     const payment = pCheck.rows[0];
-    if (!payment) return res.redirect('/?payment=failed');
-    if (payment.status === 'paid') return res.redirect(`/?payment=success&ref=${encodeURIComponent(payment.ref_id || '')}`);
-    if (payment.track_id && String(payment.track_id) !== String(trackId)) {
+    if (!payment || payment.gateway !== 'zibal') return res.redirect('/?payment=failed');
+    if (payment.status === 'paid') {
+      return res.redirect(`/?payment=success&ref=${encodeURIComponent(payment.ref_id || '')}`);
+    }
+    if (payment.status !== 'pending') return res.redirect('/?payment=failed');
+
+    if (successStr !== '1') {
+      await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [payment.id]).catch(() => {});
+      return res.redirect('/?payment=failed');
+    }
+
+    const numericTrackId = Number(trackIdStr);
+    if (!/^\d+$/.test(trackIdStr) || !Number.isSafeInteger(numericTrackId) || numericTrackId <= 0) {
+      return res.redirect('/?payment=failed');
+    }
+    // Fail-closed: track_id MUST exist in DB and strictly match callback param
+    if (!payment.track_id || String(payment.track_id) !== trackIdStr) {
+      return res.redirect('/?payment=failed');
+    }
+
+    const dupTrack = await query(
+      `SELECT id FROM payments WHERE track_id = $1 AND status = 'paid' AND id <> $2 LIMIT 1`,
+      [trackIdStr, payment.id]
+    );
+    if (dupTrack.rows.length > 0) {
       return res.redirect('/?payment=failed');
     }
 
     const payCfg = getPaymentConfig(process.env);
     if (!payCfg.zibalMerchant) return res.redirect('/?payment=failed');
 
-    const vResp = await fetchWithTimeout('https://gateway.zibal.ir/v1/verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ merchant: payCfg.zibalMerchant, trackId: Number(trackId) })
-    }, 15000);
-    const vData = await vResp.json();
-
-    const expectedRial = payment.amount_toman * 10;
-    const amountOk = vData.amount === undefined || Number(vData.amount) === expectedRial;
-
-    if ((vData.result === 100 || vData.result === 201) && amountOk) {
-      const refId = String(vData.refNumber || trackId);
-      await withTransaction(async (client) => {
-        const lock = await client.query('SELECT status, user_id, days FROM payments WHERE id = $1 FOR UPDATE', [payment.id]);
-        if (lock.rows[0]?.status !== 'pending') return;
-        await client.query(`UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW() WHERE id = $2`, [refId, payment.id]);
-        await activateUserSubscriptionTx(client, lock.rows[0].user_id, lock.rows[0].days);
-      });
-      return res.redirect(`/?payment=success&ref=${encodeURIComponent(refId)}`);
+    let vResp;
+    let vData;
+    try {
+      vResp = await fetchWithTimeout('https://gateway.zibal.ir/v1/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ merchant: payCfg.zibalMerchant, trackId: numericTrackId })
+      }, 15000);
+      if (!vResp.ok) {
+        console.error('Zibal verify HTTP error:', vResp.status);
+        return res.redirect('/?payment=failed');
+      }
+      vData = await vResp.json();
+    } catch (netErr) {
+      // Transient network/timeout error: do NOT permanently mark pending payment as failed
+      console.error('Zibal verify transient error:', netErr.message);
+      return res.redirect('/?payment=failed');
     }
-  } catch (e) {
-    console.error('Zibal verify error:', e.message);
-  }
-  await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [String(orderId)]).catch(() => {});
-  res.redirect('/?payment=failed');
-});
 
-// Callback زرین‌پال v4 (جدید و کامل در نسخه ۲.۰ + پشتیبانی از ZARINPAL_SANDBOX)
-app.get('/api/payment/callback/zarinpal', async (req, res) => {
-  const { orderId, Authority, Status } = req.query;
-  if (!orderId || String(Status) !== 'OK' || !Authority) {
-    if (orderId) await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [String(orderId)]).catch(() => {});
+    const expectedRial = Number(payment.amount_toman) * 10;
+    const amountOk = vData?.amount !== undefined && vData?.amount !== null && Number(vData.amount) === expectedRial;
+    const orderIdOk = vData?.orderId === undefined || vData?.orderId === null || String(vData.orderId) === String(payment.id);
+
+    if ((vData?.result === 100 || vData?.result === 201) && amountOk && orderIdOk) {
+      const refId = String(vData.refNumber || trackIdStr);
+      const outcome = await withTransaction(async (client) => {
+        const upd = await client.query(
+          `UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW()
+           WHERE id = $2 AND status = 'pending'
+           RETURNING user_id, days`,
+          [refId, payment.id]
+        );
+        if (upd.rows.length === 0) {
+          const cur = await client.query('SELECT status, ref_id FROM payments WHERE id = $1', [payment.id]);
+          if (cur.rows[0]?.status === 'paid') {
+            return { ok: true, refId: cur.rows[0].ref_id || refId };
+          }
+          return { ok: false };
+        }
+        await activateUserSubscriptionTx(client, upd.rows[0].user_id, upd.rows[0].days);
+        return { ok: true, refId };
+      });
+      if (!outcome.ok) return res.redirect('/?payment=failed');
+      return res.redirect(`/?payment=success&ref=${encodeURIComponent(outcome.refId)}`);
+    }
+
+    // Explicit gateway decline or amount/orderId mismatch
+    await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [payment.id]).catch(() => {});
+    return res.redirect('/?payment=failed');
+  } catch (e) {
+    console.error('Zibal callback error:', e.message);
     return res.redirect('/?payment=failed');
   }
+});
+
+// Callback زرین‌پال v4 (Fail-closed، قفل تراکنش، چک authority و محافظت در برابر خطای موقت شبکه)
+app.get('/api/payment/callback/zarinpal', paymentLimiter, async (req, res) => {
+  const orderId = String(req.query.orderId || '').trim();
+  const authority = String(req.query.Authority || '').trim();
+  const statusStr = String(req.query.Status || '').trim();
+
+  if (!orderId) return res.redirect('/?payment=failed');
 
   try {
-    const pCheck = await query('SELECT * FROM payments WHERE id = $1', [String(orderId)]);
+    const pCheck = await query('SELECT * FROM payments WHERE id = $1', [orderId]);
     const payment = pCheck.rows[0];
-    if (!payment) return res.redirect('/?payment=failed');
-    if (payment.status === 'paid') return res.redirect(`/?payment=success&ref=${encodeURIComponent(payment.ref_id || '')}`);
-    if (payment.authority && String(payment.authority) !== String(Authority)) {
+    if (!payment || payment.gateway !== 'zarinpal') return res.redirect('/?payment=failed');
+    if (payment.status === 'paid') {
+      return res.redirect(`/?payment=success&ref=${encodeURIComponent(payment.ref_id || '')}`);
+    }
+    if (payment.status !== 'pending') return res.redirect('/?payment=failed');
+
+    if (statusStr !== 'OK' || !authority) {
+      await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [payment.id]).catch(() => {});
+      return res.redirect('/?payment=failed');
+    }
+
+    // Fail-closed: authority MUST exist in DB and strictly match callback param
+    if (!payment.authority || String(payment.authority) !== authority) {
+      return res.redirect('/?payment=failed');
+    }
+
+    const dupAuth = await query(
+      `SELECT id FROM payments WHERE authority = $1 AND status = 'paid' AND id <> $2 LIMIT 1`,
+      [authority, payment.id]
+    );
+    if (dupAuth.rows.length > 0) {
       return res.redirect('/?payment=failed');
     }
 
     const payCfg = getPaymentConfig(process.env);
     if (!payCfg.zarinpalMerchant) return res.redirect('/?payment=failed');
 
-    const vResp = await fetchWithTimeout(payCfg.zarinpalVerifyUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        merchant_id: payCfg.zarinpalMerchant,
-        amount: payment.amount_toman * 10,
-        authority: String(Authority)
-      })
-    }, 15000);
-    const vData = await vResp.json();
-    const code = vData?.data?.code;
-
-    if (code === 100 || code === 101) {
-      const refId = String(vData.data.ref_id || Authority);
-      await withTransaction(async (client) => {
-        const lock = await client.query('SELECT status, user_id, days FROM payments WHERE id = $1 FOR UPDATE', [payment.id]);
-        if (lock.rows[0]?.status !== 'pending') return;
-        await client.query(`UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW() WHERE id = $2`, [refId, payment.id]);
-        await activateUserSubscriptionTx(client, lock.rows[0].user_id, lock.rows[0].days);
-      });
-      return res.redirect(`/?payment=success&ref=${encodeURIComponent(refId)}`);
+    let vResp;
+    let vData;
+    try {
+      vResp = await fetchWithTimeout(payCfg.zarinpalVerifyUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          merchant_id: payCfg.zarinpalMerchant,
+          amount: Number(payment.amount_toman) * 10,
+          authority
+        })
+      }, 15000);
+      if (!vResp.ok) {
+        console.error('Zarinpal verify HTTP error:', vResp.status);
+        return res.redirect('/?payment=failed');
+      }
+      vData = await vResp.json();
+    } catch (netErr) {
+      // Transient network/timeout error: do NOT permanently mark pending payment as failed
+      console.error('Zarinpal verify transient error:', netErr.message);
+      return res.redirect('/?payment=failed');
     }
+
+    const code = vData?.data?.code;
+    if (code === 100 || code === 101) {
+      const refId = String(vData.data.ref_id || authority);
+      const outcome = await withTransaction(async (client) => {
+        const upd = await client.query(
+          `UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW()
+           WHERE id = $2 AND status = 'pending'
+           RETURNING user_id, days`,
+          [refId, payment.id]
+        );
+        if (upd.rows.length === 0) {
+          const cur = await client.query('SELECT status, ref_id FROM payments WHERE id = $1', [payment.id]);
+          if (cur.rows[0]?.status === 'paid') {
+            return { ok: true, refId: cur.rows[0].ref_id || refId };
+          }
+          return { ok: false };
+        }
+        await activateUserSubscriptionTx(client, upd.rows[0].user_id, upd.rows[0].days);
+        return { ok: true, refId };
+      });
+      if (!outcome.ok) return res.redirect('/?payment=failed');
+      return res.redirect(`/?payment=success&ref=${encodeURIComponent(outcome.refId)}`);
+    }
+
+    // Explicit gateway decline
+    await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [payment.id]).catch(() => {});
+    return res.redirect('/?payment=failed');
   } catch (e) {
-    console.error('Zarinpal verify error:', e.message);
+    console.error('Zarinpal callback error:', e.message);
+    return res.redirect('/?payment=failed');
   }
-  await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [String(orderId)]).catch(() => {});
-  res.redirect('/?payment=failed');
 });
 
 // ================= Admin Panel APIs (Scalable & Paginated) =================
@@ -2959,6 +3262,7 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
     ]);
 
     const aiConfig = await loadAiConfig();
+    const masterCode = getAdminMasterCode();
 
     res.json({
       stats: {
@@ -2976,9 +3280,17 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
       meta: metaRes.rows[0]?.value || {},
       aiConfig: getAiRuntimeStatus(aiConfig),
       allowedAutoModels: ALLOWED_AUTO_MODELS,
-      adminCodes: codesRes.rows.map(c => ({
-        code: c.code, label: c.label, maxUses: c.max_uses, usedCount: c.used_count, active: c.active
-      })),
+      adminCodes: codesRes.rows.map(c => {
+        const isMaster = Boolean(masterCode && safeSecretEqual(c.code, masterCode));
+        return {
+          code: isMaster ? '***' : c.code,
+          label: c.label,
+          maxUses: c.max_uses,
+          usedCount: c.used_count,
+          active: c.active,
+          isMaster
+        };
+      }),
       coupons: couponsRes.rows.map(c => ({
         code: c.code, percent: c.percent, label: c.label, active: c.active
       })),
@@ -3247,6 +3559,11 @@ app.delete('/api/admin/questions', requireAdmin, async (req, res) => {
       return count;
     });
 
+    auditLog('admin_questions_bulk_deleted', req, {
+      scope: isAllSubjects ? 'all' : rawSubject,
+      deletedCount
+    });
+
     res.json({
       deletedCount,
       scope: isAllSubjects ? 'all' : rawSubject,
@@ -3280,6 +3597,7 @@ app.delete('/api/admin/questions/:id', requireAdmin, async (req, res) => {
       return true;
     });
     if (!deleted) return res.status(404).json({ error: 'سوال یافت نشد.' });
+    auditLog('admin_question_deleted', req, { questionId: req.params.id });
     res.json({ message: 'سوال با موفقیت حذف شد.' });
   } catch (err) {
     res.status(500).json({ error: 'خطا در حذف سوال.' });
@@ -3648,6 +3966,8 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
 app.patch('/api/admin/users/:id', requireAdmin, async (req, res) => {
   try {
     const targetId = req.params.id;
+    let roleChangedTo = null;
+    let vipDaysGranted = null;
     const updated = await withTransaction(async (client) => {
       const r = await client.query('SELECT * FROM users WHERE id = $1 FOR UPDATE', [targetId]);
       const target = r.rows[0];
@@ -3664,22 +3984,31 @@ app.patch('/api/admin/users/:id', requireAdmin, async (req, res) => {
           throw err;
         }
         await client.query('UPDATE users SET role = $1 WHERE id = $2', [req.body.role, targetId]);
+        roleChangedTo = req.body.role;
       }
 
-      if (typeof req.body.grantVipDays === 'number') {
-        if (req.body.grantVipDays <= 0) {
+      if (typeof req.body.grantVipDays === 'number' && Number.isFinite(req.body.grantVipDays)) {
+        const safeDays = Math.min(3650, req.body.grantVipDays);
+        if (safeDays <= 0) {
           await client.query('UPDATE users SET vip_until = NULL WHERE id = $1', [targetId]);
+          vipDaysGranted = 0;
         } else {
-          await activateUserSubscriptionTx(client, targetId, req.body.grantVipDays);
+          await activateUserSubscriptionTx(client, targetId, safeDays);
+          vipDaysGranted = safeDays;
         }
       }
 
       const finalRes = await client.query('SELECT * FROM users WHERE id = $1', [targetId]);
       return finalRes.rows[0];
     });
+    auditLog('admin_user_updated', req, {
+      targetUserId: targetId,
+      roleChangedTo,
+      vipDaysGranted
+    });
     res.json({ user: sanitizeUser(updated), message: 'تغییرات کاربر اعمال شد.' });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در ویرایش کاربر.' });
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'خطا در ویرایش کاربر.' });
   }
 });
 
@@ -3695,6 +4024,7 @@ app.post('/api/admin/codes', requireAdmin, async (req, res) => {
       INSERT INTO admin_codes (code, label, max_uses, used_count, active)
       VALUES ($1,$2,$3,0,TRUE) RETURNING *
     `, [code, label, maxUses]);
+    auditLog('admin_code_created', req, { code, maxUses, label });
     res.status(201).json({ adminCode: rows[0], message: `کد ادمین ${code} ساخته شد.` });
   } catch (err) {
     if (err.code === '23505') return res.status(409).json({ error: 'این کد قبلاً ثبت شده است.' });
@@ -3703,8 +4033,16 @@ app.post('/api/admin/codes', requireAdmin, async (req, res) => {
 });
 
 app.delete('/api/admin/codes/:code', requireAdmin, async (req, res) => {
-  await query('DELETE FROM admin_codes WHERE code = $1', [req.params.code]);
-  res.json({ message: 'کد ادمین حذف شد.' });
+  try {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    if (!code) return res.status(400).json({ error: 'کد ادمین نامعتبر است.' });
+    const r = await query('DELETE FROM admin_codes WHERE UPPER(code) = $1 RETURNING code', [code]);
+    if (r.rows.length === 0) return res.status(404).json({ error: 'کد ادمین یافت نشد.' });
+    auditLog('admin_code_deleted', req, { code: r.rows[0].code });
+    res.json({ message: 'کد ادمین حذف شد.' });
+  } catch {
+    res.status(500).json({ error: 'خطا در حذف کد ادمین.' });
+  }
 });
 
 // مدیریت کدهای تخفیف
@@ -3721,6 +4059,7 @@ app.post('/api/admin/coupons', requireAdmin, async (req, res) => {
       ON CONFLICT (code) DO UPDATE SET percent = EXCLUDED.percent, label = EXCLUDED.label, active = TRUE
       RETURNING *
     `, [code, percent, label]);
+    auditLog('admin_coupon_created', req, { code, percent, label });
     res.status(201).json({ coupon: rows[0], message: `کد تخفیف ${code} (${percent}٪) فعال شد.` });
   } catch {
     res.status(500).json({ error: 'خطا در ثبت کد تخفیف.' });
@@ -3728,8 +4067,16 @@ app.post('/api/admin/coupons', requireAdmin, async (req, res) => {
 });
 
 app.delete('/api/admin/coupons/:code', requireAdmin, async (req, res) => {
-  await query('DELETE FROM coupons WHERE code = $1', [req.params.code]);
-  res.json({ message: 'کد تخفیف حذف شد.' });
+  try {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    if (!code) return res.status(400).json({ error: 'کد تخفیف نامعتبر است.' });
+    const r = await query('DELETE FROM coupons WHERE UPPER(code) = $1 RETURNING code', [code]);
+    if (r.rows.length === 0) return res.status(404).json({ error: 'کد تخفیف یافت نشد.' });
+    auditLog('admin_coupon_deleted', req, { code: r.rows[0].code });
+    res.json({ message: 'کد تخفیف حذف شد.' });
+  } catch {
+    res.status(500).json({ error: 'خطا در حذف کد تخفیف.' });
+  }
 });
 
 // تنظیمات تاریخ آزمون و متادیتا از پنل مدیریت
@@ -3749,16 +4096,31 @@ app.patch('/api/admin/meta', requireAdmin, async (req, res) => {
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
       [JSON.stringify(nextMeta)]
     );
+    auditLog('admin_meta_updated', req, { examCycle: nextMeta.examCycle, examDate: nextMeta.examDate });
     res.json({ meta: nextMeta, message: 'تنظیمات سیستم ذخیره شد.' });
   } catch {
     res.status(500).json({ error: 'خطا در ذخیره تنظیمات.' });
   }
 });
 
+function getSafeUrlOrigin(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return null;
+  try {
+    return new URL(s).origin;
+  } catch {
+    return null;
+  }
+}
+
 // تنظیمات ورود و اتصال API هوش مصنوعی (ویژه ادمین — بدون ذخیره یا نمایش کلید در مرورگر)
 app.get('/api/admin/ai-config', requireAdmin, async (req, res) => {
-  const cfg = await loadAiConfig();
-  res.json({ aiConfig: getAiRuntimeStatus(cfg), allowedAutoModels: ALLOWED_AUTO_MODELS });
+  try {
+    const cfg = await loadAiConfig();
+    res.json({ aiConfig: getAiRuntimeStatus(cfg), allowedAutoModels: ALLOWED_AUTO_MODELS });
+  } catch {
+    res.status(500).json({ error: 'خطا در دریافت تنظیمات API هوش مصنوعی.' });
+  }
 });
 
 app.patch('/api/admin/ai-config', requireAdmin, async (req, res) => {
@@ -3777,6 +4139,14 @@ app.patch('/api/admin/ai-config', requireAdmin, async (req, res) => {
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
       [JSON.stringify(nextCfg)]
     );
+    auditLog('admin_ai_config_updated', req, {
+      mode: nextCfg.mode,
+      autoModel: nextCfg.autoModel,
+      customBaseUrl: nextCfg.customBaseUrl,
+      customModel: nextCfg.customModel,
+      userAccess: nextCfg.userAccess,
+      dailyUserQuota: nextCfg.dailyUserQuota
+    });
     res.json({
       aiConfig: getAiRuntimeStatus(nextCfg),
       message: nextCfg.mode === 'manual'
@@ -3799,13 +4169,32 @@ app.post('/api/admin/ai-config/test', aiLimiter, requireAdmin, async (req, res) 
     }
     const existing = await loadAiConfig();
     const candidateCfg = sanitizeAiConfig({ ...existing, ...body });
+
+    if (candidateCfg.mode === 'manual') {
+      const targetUrl = candidateCfg.customBaseUrl || String(process.env.CUSTOM_AI_BASE_URL || '').trim();
+      const targetOrigin = getSafeUrlOrigin(targetUrl);
+      const allowedOrigins = new Set(
+        [
+          getSafeUrlOrigin(existing.customBaseUrl),
+          getSafeUrlOrigin(process.env.CUSTOM_AI_BASE_URL)
+        ].filter(Boolean)
+      );
+      if (!targetOrigin || !allowedOrigins.has(targetOrigin)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'برای جلوگیری از افشای کلید سرور، تست اتصال دستی فقط برای مبدا (Origin) ذخیره‌شده یا تنظیم‌شده در CUSTOM_AI_BASE_URL مجاز است.'
+        });
+      }
+    }
+
     const result = await testAiConnection(candidateCfg);
+    auditLog('admin_ai_config_tested', req, { mode: result.mode, model: result.model, ok: true });
     res.json({
       ...result,
       message: `اتصال به سرویس هوش مصنوعی (${result.mode === 'manual' ? 'API دستی' : 'API خودکار برنامه'} · ${result.model}) با موفقیت تایید شد (${result.latencyMs}ms).`
     });
   } catch (err) {
-    res.status(err.status || 502).json({ ok: false, error: err.message || 'تست اتصال ناموفق بود.' });
+    res.status(err.status || 502).json({ ok: false, error: err.status && err.status < 500 ? err.message : 'تست اتصال ناموفق بود.' });
   }
 });
 
@@ -4468,6 +4857,9 @@ async function start() {
             ? `http://${listenCfg.host}:${listenCfg.target}`
             : String(listenCfg.target);
         console.log(`🚀 ResiPro PWA v2.0 running on ${label} (Payment: ${payCfg.mode})`);
+        if (String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production' && payCfg.mode === 'sandbox') {
+          console.warn('⚠️ PAYMENT_MODE is unset or "sandbox" in production; switch to PAYMENT_MODE=zibal|zarinpal and configure BASE_URL before accepting live payments.');
+        }
         resolve(serverInstance);
       };
 

@@ -43,6 +43,23 @@
   // Client-side instant cache for repeated first-attempt queries (0ms response)
   const CLIENT_CACHE = new Map();
   let activeFetchController = null;
+  let activeSpeechController = null;
+  const activeRejectControllers = new Map();
+
+  function abortAllMnemonicRequests() {
+    if (activeFetchController) {
+      try { activeFetchController.abort(); } catch {}
+      activeFetchController = null;
+    }
+    if (activeSpeechController) {
+      try { activeSpeechController.abort(); } catch {}
+      activeSpeechController = null;
+    }
+    for (const ctrl of activeRejectControllers.values()) {
+      try { ctrl.abort(); } catch {}
+    }
+    activeRejectControllers.clear();
+  }
 
   const mnState = {
     isOpen: false,
@@ -360,10 +377,9 @@
 
   function closeMnemonicModal() {
     stopVoiceRecognition({ skipParse: true });
-    if (activeFetchController) {
-      try { activeFetchController.abort(); } catch {}
-      activeFetchController = null;
-    }
+    abortAllMnemonicRequests();
+    mnState.loading = false;
+    mnState.parsingSpeech = false;
     mnState.quiz.active = false;
     mnState.isOpen = false;
     const overlay = document.getElementById('mnemonicOverlay');
@@ -533,6 +549,10 @@
     if (canRecordMedia) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!mnState.isOpen) {
+          try { stream.getTracks().forEach((t) => t.stop()); } catch {}
+          return;
+        }
         mnState.mediaStream = stream;
 
         const mime = pickSupportedAudioMime();
@@ -711,6 +731,12 @@
   }
 
   async function processRecordedAudioBlob(blob, mimeType) {
+    if (activeSpeechController) {
+      try { activeSpeechController.abort(); } catch {}
+    }
+    const controller = new AbortController();
+    activeSpeechController = controller;
+
     mnState.parsingSpeech = true;
     mnState.errorMsg = '';
     renderMnemonicBody();
@@ -721,9 +747,12 @@
       }
 
       const audioBase64 = await blobToBase64(blob);
+      if (controller.signal.aborted || !mnState.isOpen) return;
+
       const res = await fetch('/api/mnemonic/transcribe-audio', {
         method: 'POST',
         headers: buildRequestHeaders(),
+        signal: controller.signal,
         body: JSON.stringify({
           audioBase64,
           mimeType,
@@ -731,6 +760,7 @@
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || !mnState.isOpen) return;
       if (!res.ok) {
         throw new Error(data.error || 'خطا در تبدیل صدا به متن مراحل.');
       }
@@ -748,17 +778,33 @@
       }
       renderMnemonicBody();
 
-      if (detected.length >= 2) {
+      if (detected.length >= 2 && mnState.isOpen && !controller.signal.aborted) {
         await generateSuggestions({ isRegenerate: false });
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (!mnState.isOpen) return;
       mnState.parsingSpeech = false;
       mnState.errorMsg = err.message || 'خطا در پردازش صدای ضبط‌شده.';
       renderMnemonicBody();
+    } finally {
+      if (activeSpeechController === controller) {
+        activeSpeechController = null;
+        if (mnState.parsingSpeech) {
+          mnState.parsingSpeech = false;
+          if (mnState.isOpen) renderMnemonicBody();
+        }
+      }
     }
   }
 
   async function processSpokenTranscript(rawTranscript) {
+    if (activeSpeechController) {
+      try { activeSpeechController.abort(); } catch {}
+    }
+    const controller = new AbortController();
+    activeSpeechController = controller;
+
     mnState.parsingSpeech = true;
     mnState.errorMsg = '';
     renderMnemonicBody();
@@ -770,12 +816,14 @@
       const res = await fetch('/api/mnemonic/parse-speech', {
         method: 'POST',
         headers: buildRequestHeaders(),
+        signal: controller.signal,
         body: JSON.stringify({
           transcript: rawTranscript,
           language: mnState.language
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || !mnState.isOpen) return;
       if (!res.ok) {
         throw new Error(data.error || 'خطا در مرتب‌سازی هوشمند گفتار.');
       }
@@ -794,10 +842,12 @@
       renderMnemonicBody();
 
       // Automatically trigger acronym generation right after AI speech parsing
-      if (detected.length >= 2) {
+      if (detected.length >= 2 && mnState.isOpen && !controller.signal.aborted) {
         await generateSuggestions({ isRegenerate: false });
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (!mnState.isOpen) return;
       // Transparent local fallback so spoken text is never lost
       const fallbackText = splitSpeechLocally(rawTranscript, mnState.language);
       mnState.rawText = typeof fallbackText === 'string' ? fallbackText : rawTranscript;
@@ -805,6 +855,14 @@
       mnState.errorMsg = `${err.message || 'خطا در پردازش هوشمند گفتار'} — متن گفتاری به‌صورت محلی تفکیک شد و می‌توانید ویرایش کنید.`;
       syncInputSignature();
       renderMnemonicBody();
+    } finally {
+      if (activeSpeechController === controller) {
+        activeSpeechController = null;
+        if (mnState.parsingSpeech) {
+          mnState.parsingSpeech = false;
+          if (mnState.isOpen) renderMnemonicBody();
+        }
+      }
     }
   }
 
@@ -868,8 +926,13 @@
     if (activeFetchController) {
       try { activeFetchController.abort(); } catch {}
     }
+    for (const ctrl of activeRejectControllers.values()) {
+      try { ctrl.abort(); } catch {}
+    }
+    activeRejectControllers.clear();
     const controller = new AbortController();
     activeFetchController = controller;
+    const requestSig = mnState.inputSignature;
 
     mnState.loading = true;
     mnState.errorMsg = '';
@@ -897,6 +960,7 @@
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || !mnState.isOpen || mnState.inputSignature !== requestSig) return;
       if (!res.ok) {
         throw new Error(data.error || 'خطا در دریافت پیشنهاد از سرور هوش مصنوعی.');
       }
@@ -939,6 +1003,7 @@
       }
     } catch (err) {
       if (err && err.name === 'AbortError') return;
+      if (!mnState.isOpen || mnState.inputSignature !== requestSig) return;
       mnState.errorMsg = err.message || 'خطا در ارتباط با هوش مصنوعی.';
       mnState.offlineFallbackOffered = true;
       // Provide immediate local initial-letter fallback alongside clear error banner so user is never blocked
@@ -948,7 +1013,7 @@
       if (activeFetchController === controller) {
         activeFetchController = null;
         mnState.loading = false;
-        renderMnemonicBody();
+        if (mnState.isOpen) renderMnemonicBody();
       }
     }
   }
@@ -962,6 +1027,14 @@
 
     const items = syncInputSignature();
     if (items.length < 2) return;
+    const requestSig = mnState.inputSignature;
+
+    const prevCtrl = activeRejectControllers.get(uid);
+    if (prevCtrl) {
+      try { prevCtrl.abort(); } catch {}
+    }
+    const controller = new AbortController();
+    activeRejectControllers.set(uid, controller);
 
     // Immediately add rejected code to blacklist history
     if (target.code && !mnState.generatedHistory.includes(target.code)) {
@@ -989,6 +1062,7 @@
       const res = await fetch('/api/mnemonic', {
         method: 'POST',
         headers: buildRequestHeaders(),
+        signal: controller.signal,
         body: JSON.stringify({
           items,
           language: mnState.language,
@@ -1001,6 +1075,7 @@
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || !mnState.isOpen || mnState.inputSignature !== requestSig) return;
       if (!res.ok) {
         throw new Error(data.error || 'خطا در تولید ایده جایگزین.');
       }
@@ -1029,13 +1104,18 @@
         };
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (!mnState.isOpen || mnState.inputSignature !== requestSig) return;
       const currentIdx = mnState.suggestions.findIndex((s) => s.uid === uid);
       if (currentIdx >= 0) {
         mnState.suggestions[currentIdx] = { ...mnState.suggestions[currentIdx], loading: false };
       }
       mnState.errorMsg = err.message || 'خطا در دریافت ایده جدید.';
     } finally {
-      renderMnemonicBody();
+      if (activeRejectControllers.get(uid) === controller) {
+        activeRejectControllers.delete(uid);
+        if (mnState.isOpen) renderMnemonicBody();
+      }
     }
   }
 

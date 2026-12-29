@@ -14,10 +14,10 @@ const {
   extractPersianExamYear,
   computeConceptPriority,
   getRoutedSubjectCodes
-} = require('./syllabus-engine');
+} = require('../public/syllabus-engine');
 
 const rawSyllabus = JSON.parse(
-  fs.readFileSync(path.join(__dirname, 'assets', 'aistudio', 'syllabus_cycle54_58ed0ca4.json'), 'utf8')
+  fs.readFileSync(path.join(__dirname, '..', 'public', 'assets', 'syllabus', 'syllabus_cycle54.json'), 'utf8')
 );
 const index = createSyllabusIndex(rawSyllabus);
 

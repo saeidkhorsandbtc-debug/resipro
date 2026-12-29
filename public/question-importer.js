@@ -376,7 +376,7 @@
 
     for (const raw of rawItems) {
       const picked = extractRawCorrectField(raw);
-      if (picked.value === undefined) continue;
+      if (picked.value === undefined || picked.oneBasedArray) continue;
       const ascii = toAsciiDigits(picked.value).trim();
       if (!/^-?\d+$/.test(ascii)) continue;
       const n = Number(ascii);

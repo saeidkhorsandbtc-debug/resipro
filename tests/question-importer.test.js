@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const importer = require('./question-importer');
+const importer = require('../public/question-importer');
 
 const VALID_SUBJECTS = new Set(importer.SUBJECT_CATALOG.map((s) => s.id));
 

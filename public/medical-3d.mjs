@@ -574,6 +574,7 @@ class SharedMedical3DEngine {
     this.resizeObserver = null;
 
     this.rafId = 0;
+    this.timerId = 0;
     this.isRunning = false;
     this.contextLost = false;
     this.lastTs = 0;
@@ -874,8 +875,11 @@ class SharedMedical3DEngine {
     this.isRunning = false;
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
-      clearTimeout(this.rafId);
       this.rafId = 0;
+    }
+    if (this.timerId) {
+      clearTimeout(this.timerId);
+      this.timerId = 0;
     }
   }
 
@@ -883,27 +887,42 @@ class SharedMedical3DEngine {
     try {
       const gl = this.renderer.getContext();
       if (!gl || typeof gl.fenceSync !== 'function') {
-        this.rafId = window.setTimeout(cb, 80);
+        this.timerId = window.setTimeout(() => {
+          this.timerId = 0;
+          cb();
+        }, 80);
         return;
       }
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
       const poll = () => {
-        if (!this.isRunning) {
-          if (sync) gl.deleteSync(sync);
-          return;
-        }
-        const st = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
-        if (st === gl.UNSIGNALED) {
-          this.rafId = window.setTimeout(poll, 6);
-        } else {
-          if (sync) gl.deleteSync(sync);
-          this.rafId = window.setTimeout(cb, 80);
+        this.timerId = 0;
+        try {
+          if (!this.isRunning) {
+            if (sync) gl.deleteSync(sync);
+            return;
+          }
+          const st = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
+          if (st === gl.UNSIGNALED) {
+            this.timerId = window.setTimeout(poll, 6);
+          } else {
+            if (sync) gl.deleteSync(sync);
+            this.timerId = window.setTimeout(() => {
+              this.timerId = 0;
+              cb();
+            }, 80);
+          }
+        } catch {
+          try { if (sync) gl.deleteSync(sync); } catch {}
+          this.stopLoop();
         }
       };
-      this.rafId = window.setTimeout(poll, 6);
+      this.timerId = window.setTimeout(poll, 6);
     } catch {
-      this.rafId = window.setTimeout(cb, 80);
+      this.timerId = window.setTimeout(() => {
+        this.timerId = 0;
+        cb();
+      }, 80);
     }
   }
 

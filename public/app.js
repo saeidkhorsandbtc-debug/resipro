@@ -2,9 +2,65 @@
    رزیدنت‌پرو ۵۴ — نسخه ۲.۰ (PostgreSQL + آماده ۵۰۰۰+ سوال + موتور آزمون امن)
    ===================================================================== */
 
+function safeStorageGet(key, fallback = null) {
+  try {
+    const val = localStorage.getItem(key);
+    return val === null ? fallback : val;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeStorageSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeStorageRemove(key) {
+  try {
+    localStorage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeJsonParse(raw, fallback) {
+  if (typeof raw !== 'string' || !raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed === null || typeof parsed !== 'object' ? fallback : parsed;
+  } catch {
+    return fallback;
+  }
+}
+
+function createEmptyGuestProgress() {
+  return { answers: {}, bookmarks: [], doubtful: [], highlights: {}, fsrs: {}, notes: {}, expHighlights: {} };
+}
+
+function readInitialGuestProgress() {
+  const empty = createEmptyGuestProgress();
+  const parsed = safeJsonParse(safeStorageGet('resipro_guest_progress', ''), null);
+  if (!parsed || Array.isArray(parsed)) return empty;
+  return {
+    answers: parsed.answers && typeof parsed.answers === 'object' && !Array.isArray(parsed.answers) ? parsed.answers : {},
+    bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
+    doubtful: Array.isArray(parsed.doubtful) ? parsed.doubtful : [],
+    highlights: parsed.highlights && typeof parsed.highlights === 'object' && !Array.isArray(parsed.highlights) ? parsed.highlights : {},
+    fsrs: parsed.fsrs && typeof parsed.fsrs === 'object' && !Array.isArray(parsed.fsrs) ? parsed.fsrs : {},
+    notes: parsed.notes && typeof parsed.notes === 'object' && !Array.isArray(parsed.notes) ? parsed.notes : {},
+    expHighlights: parsed.expHighlights && typeof parsed.expHighlights === 'object' && !Array.isArray(parsed.expHighlights) ? parsed.expHighlights : {}
+  };
+}
+
 function readInitialMotion() {
   try {
-    const saved = localStorage.getItem('resipro_motion_v1');
+    const saved = safeStorageGet('resipro_motion_v1');
     if (saved === 'on' || saved === 'off') return saved === 'on';
     if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
   } catch {}
@@ -12,8 +68,8 @@ function readInitialMotion() {
 }
 
 const state = {
-  token: localStorage.getItem('resipro_token') || null,
-  theme: localStorage.getItem('resipro_theme_v3') || 'light',
+  token: safeStorageGet('resipro_token', null) || null,
+  theme: safeStorageGet('resipro_theme_v3', 'light') || 'light',
   motionEnabled: readInitialMotion(),
   focusMode: false,
   deferredPrompt: null,
@@ -47,7 +103,7 @@ const state = {
   activeLessonId: null,
   activeLessonData: null,
   activeLessonHighlights: [],
-  readerFontSize: Number(localStorage.getItem('resipro_font_size')) || 15.5,
+  readerFontSize: Number(safeStorageGet('resipro_font_size', '15.5')) || 15.5,
   // آزمون فعال
   quiz: null,
   quizTimerInterval: null,
@@ -57,8 +113,9 @@ const state = {
   adminQ: { page: 1, limit: 20, subjectId: 'all', search: '', items: [], pagination: { page: 1, total: 0, totalPages: 1 } },
   adminU: { page: 1, limit: 20, search: '', items: [], pagination: { page: 1, total: 0, totalPages: 1 } },
   adminLessons: [],
+  bulkUploadActive: false,
   // پیشرفت محلی مهمان
-  guestProgress: JSON.parse(localStorage.getItem('resipro_guest_progress') || '{"answers":{},"bookmarks":[],"doubtful":[],"highlights":{},"fsrs":{},"notes":{},"expHighlights":{}}')
+  guestProgress: readInitialGuestProgress()
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -77,12 +134,12 @@ function faNum(n) {
 }
 
 function saveGuestProgress() {
-  localStorage.setItem('resipro_guest_progress', JSON.stringify(state.guestProgress));
+  safeStorageSet('resipro_guest_progress', JSON.stringify(state.guestProgress));
 }
 
 function clearGuestProgress() {
-  state.guestProgress = { answers: {}, bookmarks: [], doubtful: [], highlights: {}, fsrs: {}, notes: {}, expHighlights: {} };
-  localStorage.removeItem('resipro_guest_progress');
+  state.guestProgress = createEmptyGuestProgress();
+  safeStorageRemove('resipro_guest_progress');
 }
 
 // ================= IndexedDB کش آفلاین درسنامه‌ها =================
@@ -141,16 +198,53 @@ const idbHelper = (() => {
   };
 })();
 
+// ================= پاک‌سازی کامل نشست کاربری (خروج / خطای ۴۰۱) =================
+async function clearSessionState({ clearOffline = true, navigateHomeIfAdmin = true } = {}) {
+  state.token = null;
+  state.user = null;
+  state.userStats = null;
+  safeStorageRemove('resipro_token');
+
+  state.activeLessonId = null;
+  state.activeLessonData = null;
+  state.activeLessonHighlights = [];
+
+  if (state.quizTimerInterval) {
+    clearInterval(state.quizTimerInterval);
+    state.quizTimerInterval = null;
+  }
+  state.quiz = null;
+
+  state.quizHub.statusFilter = 'all';
+  state.quizHub.page = 1;
+
+  state.adminTab = 'overview';
+  state.adminOverview = null;
+  state.adminQ = { page: 1, limit: 20, subjectId: 'all', search: '', items: [], pagination: { page: 1, total: 0, totalPages: 1 } };
+  state.adminU = { page: 1, limit: 20, search: '', items: [], pagination: { page: 1, total: 0, totalPages: 1 } };
+  state.adminLessons = [];
+
+  if (clearOffline) {
+    await idbHelper.clearAll().catch(() => {});
+  }
+  if (typeof updateHeaderAndNav === 'function') {
+    updateHeaderAndNav();
+  }
+  if (navigateHomeIfAdmin && state.currentView === 'admin' && typeof navigate === 'function') {
+    navigate('home', { pushHistory: false });
+  }
+}
+
 // ================= ارتباط با سرور =================
 async function api(path, options = {}) {
   const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  const sentToken = Boolean(state.token);
   if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
   const res = await fetch(path, { ...options, headers });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && data.tokenExpired) {
-    state.token = null;
-    state.user = null;
-    localStorage.removeItem('resipro_token');
+  const isAuthCredentialEndpoint = /^\/api\/auth\/(login|register)(?:[?#]|$)/.test(String(path));
+  if (res.status === 401 && !isAuthCredentialEndpoint && (sentToken || data.tokenExpired)) {
+    clearSessionState({ clearOffline: true, navigateHomeIfAdmin: true });
   }
   if (!res.ok) {
     const err = new Error(data.error || 'خطا در ارتباط با سرور');
@@ -336,7 +430,7 @@ function applyMotionSetting(enabled, { silent = false, persist = true } = {}) {
   const mode = state.motionEnabled ? 'on' : 'off';
   document.documentElement.setAttribute('data-motion', mode);
   if (persist) {
-    try { localStorage.setItem('resipro_motion_v1', mode); } catch {}
+    safeStorageSet('resipro_motion_v1', mode);
   }
 
   if (!state.motionEnabled) {
@@ -466,7 +560,7 @@ function applyTheme(theme) {
   const safe = THEME_META[theme] ? theme : 'light';
   state.theme = safe;
   document.documentElement.setAttribute('data-theme', safe);
-  localStorage.setItem('resipro_theme_v3', safe);
+  safeStorageSet('resipro_theme_v3', safe);
   const meta = THEME_META[safe];
   const iconEl = $('#themeIcon');
   const labelEl = $('#themeLabel');
@@ -490,7 +584,7 @@ function applyReadingFontSize(sizePx) {
   const clamped = Math.min(20, Math.max(13, Number(sizePx) || 15.5));
   state.readerFontSize = clamped;
   document.documentElement.style.setProperty('--reading-font-size', `${clamped}px`);
-  localStorage.setItem('resipro_font_size', String(clamped));
+  safeStorageSet('resipro_font_size', String(clamped));
 }
 
 function setFocusMode(enabled, { silent = false } = {}) {
@@ -786,7 +880,7 @@ function renderHomeSubjectsHtml() {
     const pct = s.availableQuestions ? Math.round((s.solvedQuestions / s.availableQuestions) * 100) : 0;
     const tone = getSubjectToneSafe(s.id);
     return `
-      <div class="subject-tile" data-subject-open="${s.id}" style="--subj-idx:${idx};">
+      <div class="subject-tile" data-subject-open="${esc(s.id)}" style="--subj-idx:${idx};">
         <div class="subject-tile-top">
           <div class="subject-icon tone-${tone}">
             ${renderSubjectIconSafe(s.id, { size: 21 })}
@@ -1473,7 +1567,7 @@ function renderHome() {
 
       <div class="hero-visual-slot lineart-art-frame has-3d-slot" data-3d-icon="hero-helix" data-3d-tone="accent" data-3d-hero="1">
         <div class="visual-fallback-icon">${renderIconSafe('brand-ecg', { size: 46 })}</div>
-        <img src="/assets/visuals/lineart-hero.jpg" alt="تصویرسازی خطی پزشکی گوشی، نوار قلب و کتاب بالینی رزیدنت‌پرو ۵۴" referrerpolicy="no-referrer" onerror="this.style.display='none'" />
+        <img src="/assets/visuals/lineart-hero.jpg" alt="تصویرسازی خطی پزشکی گوشی، نوار قلب و کتاب بالینی رزیدنت‌پرو ۵۴" referrerpolicy="no-referrer" />
       </div>
     </div>
 
@@ -1532,6 +1626,11 @@ function renderHome() {
     </div>
   `;
 
+  const heroImg = $('#view-home .hero-visual-slot img');
+  if (heroImg) {
+    heroImg.addEventListener('error', () => { heroImg.style.display = 'none'; }, { once: true });
+    if (heroImg.complete && heroImg.naturalWidth === 0) heroImg.style.display = 'none';
+  }
   bindHomeDelegation();
   LiveTileEngine.sync();
   window.Medical3D?.mountHomeSlots($('#view-home'));
@@ -1641,14 +1740,14 @@ function renderLessons() {
     <div class="chip-scroll">
       <button class="filter-chip ${state.lessonSubjectFilter === 'all' ? 'active' : ''}" data-lfilter="all">همه درسنامه‌ها (${faNum(state.lessons.length)})</button>
       ${state.subjects.filter(s => usedSubjectIds.has(s.id)).map(s => `
-        <button class="filter-chip ${state.lessonSubjectFilter === s.id ? 'active' : ''}" data-lfilter="${s.id}">${esc(s.name)}</button>
+        <button class="filter-chip ${state.lessonSubjectFilter === s.id ? 'active' : ''}" data-lfilter="${esc(s.id)}">${esc(s.name)}</button>
       `).join('')}
     </div>
 
     ${filtered.length ? `<div class="cards-responsive-grid">${filtered.map(l => {
       const sub = state.subjects.find(s => s.id === l.subjectId);
       return `
-        <div class="lesson-card" data-open-lesson="${l.id}">
+        <div class="lesson-card" data-open-lesson="${esc(l.id)}">
           <div class="lesson-meta-row">
             <span class="tag tag-accent">${esc(sub?.name || l.subjectId)}</span>
             <span class="tag tag-violet">${esc(l.subtopic)}</span>
@@ -1951,7 +2050,7 @@ function renderQuizHub() {
     <div class="chip-scroll">
       <button class="filter-chip ${qh.subjectId === 'all' ? 'active' : ''}" data-qsub="all">همه دروس (${faNum(state.bankStats.totalQuestions)})</button>
       ${state.subjects.filter(s => s.availableQuestions > 0).map(s => `
-        <button class="filter-chip ${qh.subjectId === s.id ? 'active' : ''}" data-qsub="${s.id}">${esc(s.name)} (${faNum(s.availableQuestions)})</button>
+        <button class="filter-chip ${qh.subjectId === s.id ? 'active' : ''}" data-qsub="${esc(s.id)}">${esc(s.name)} (${faNum(s.availableQuestions)})</button>
       `).join('')}
     </div>
 
@@ -2034,7 +2133,7 @@ function renderQuizHubListOnly() {
     ${qh.items.map((q, i) => {
       const sub = state.subjects.find(s => s.id === q.subjectId);
       return `
-        <div class="lesson-card" data-jump-q="${q.id}" style="padding:13px;">
+        <div class="lesson-card" data-jump-q="${esc(q.id)}" style="padding:13px;">
           <div class="lesson-meta-row">
             <span class="tag tag-accent">${esc(sub?.name || q.subjectId)}</span>
             <span class="tag tag-violet">${esc(q.year)}</span>
@@ -2794,11 +2893,7 @@ function renderProfile() {
   $('#profUnlockAdminCodeBtn')?.addEventListener('click', openAdminUnlockSheet);
   $('#profVipStoreBtn')?.addEventListener('click', openVipStoreSheet);
   $('#profLogoutBtn')?.addEventListener('click', async () => {
-    state.token = null;
-    state.user = null;
-    state.userStats = null;
-    localStorage.removeItem('resipro_token');
-    await idbHelper.clearAll();
+    await clearSessionState({ clearOffline: true, navigateHomeIfAdmin: false });
     showToast('از حساب کاربری خارج شدید.');
     bootstrapApp();
   });
@@ -2867,7 +2962,7 @@ function openAuthSheet(mode = 'login') {
         body: JSON.stringify(payload)
       });
       state.token = res.token;
-      localStorage.setItem('resipro_token', res.token);
+      safeStorageSet('resipro_token', res.token);
       closeSheet();
       showToast(res.message, 'success');
       if (res.user?.isAdmin) launchConfetti();
@@ -2899,7 +2994,7 @@ function openAdminUnlockSheet() {
     try {
       const res = await api('/api/auth/unlock-admin', { method: 'POST', body: JSON.stringify({ code }) });
       state.token = res.token;
-      localStorage.setItem('resipro_token', res.token);
+      safeStorageSet('resipro_token', res.token);
       closeSheet();
       launchConfetti();
       showToast(res.message, 'success');
@@ -2929,7 +3024,7 @@ function openVipStoreSheet() {
     host.innerHTML = `
       <div style="margin-bottom:12px;">
         ${state.plans.map(p => `
-          <div class="plan-tile ${p.id === selectedPlanId ? 'selected' : ''}" data-pick-plan="${p.id}">
+          <div class="plan-tile ${p.id === selectedPlanId ? 'selected' : ''}" data-pick-plan="${esc(p.id)}">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
               <div>
                 <strong style="font-size:0.9rem;">${esc(p.title)}</strong>
@@ -3296,7 +3391,7 @@ async function renderAdminQuestionsTab() {
       <input id="admQSearch" class="form-input" placeholder="جستجو در متن، مبحث یا شناسه سوال..." value="${esc(aq.search)}" />
       <select id="admQSub" class="form-select" style="width:130px;flex-shrink:0;">
         <option value="all">همه دروس</option>
-        ${state.subjects.map(s => `<option value="${s.id}" ${aq.subjectId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+        ${state.subjects.map(s => `<option value="${esc(s.id)}" ${aq.subjectId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
       </select>
     </div>
     <div id="admQListArea"><div class="empty-state"><span class="material-symbols-rounded">sync</span><p>در حال بارگذاری...</p></div></div>
@@ -3441,8 +3536,8 @@ async function renderAdminLessonsTab() {
                 ${cids.map(cid => `<code class="adm-lesson-cid">${esc(cid)}</code>`).join('')}
               </div>
               <div style="display:flex;gap:5px;">
-                <button class="icon-btn small" style="color:var(--accent);" data-edit-l="${l.id}"><span class="material-symbols-rounded" style="font-size:17px;">edit</span></button>
-                <button class="icon-btn small" style="color:var(--rose-text);" data-del-l="${l.id}"><span class="material-symbols-rounded" style="font-size:17px;">delete</span></button>
+                <button class="icon-btn small" style="color:var(--accent);" data-edit-l="${esc(l.id)}"><span class="material-symbols-rounded" style="font-size:17px;">edit</span></button>
+                <button class="icon-btn small" style="color:var(--rose-text);" data-del-l="${esc(l.id)}"><span class="material-symbols-rounded" style="font-size:17px;">delete</span></button>
               </div>
             </div>
             <strong style="font-size:0.84rem;">${esc(l.title)}</strong>
@@ -3570,9 +3665,9 @@ async function loadAdminUsersPage() {
             </div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <button class="pill-btn" style="background:var(--amber-soft);color:var(--amber-text);" data-grant-vip="${u.id}" data-days="30">+۳۰ روز VIP</button>
-            ${u.isVip && !u.isAdmin ? `<button class="pill-btn" style="background:var(--rose-soft);color:var(--rose-text);" data-grant-vip="${u.id}" data-days="0">لغو VIP</button>` : ''}
-            <button class="pill-btn" style="background:var(--emerald-soft);color:var(--emerald-text);" data-toggle-role="${u.id}" data-next-role="${u.isAdmin ? 'user' : 'admin'}">${u.isAdmin ? 'لغو ادمین' : 'ارتقا به ادمین'}</button>
+            <button class="pill-btn" style="background:var(--amber-soft);color:var(--amber-text);" data-grant-vip="${esc(u.id)}" data-days="30">+۳۰ روز VIP</button>
+            ${u.isVip && !u.isAdmin ? `<button class="pill-btn" style="background:var(--rose-soft);color:var(--rose-text);" data-grant-vip="${esc(u.id)}" data-days="0">لغو VIP</button>` : ''}
+            <button class="pill-btn" style="background:var(--emerald-soft);color:var(--emerald-text);" data-toggle-role="${esc(u.id)}" data-next-role="${u.isAdmin ? 'user' : 'admin'}">${u.isAdmin ? 'لغو ادمین' : 'ارتقا به ادمین'}</button>
           </div>
         </div>
       `).join('')}
@@ -3851,7 +3946,7 @@ function openQuestionFormSheet(existingQ) {
         <div class="form-group">
           <label class="form-label">درس</label>
           <select class="form-select" name="subjectId">
-            ${state.subjects.map(s => `<option value="${s.id}" ${s.id === q.subjectId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+            ${state.subjects.map(s => `<option value="${esc(s.id)}" ${s.id === q.subjectId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
           </select>
         </div>
         <div class="form-group">
@@ -4446,6 +4541,7 @@ function openBulkImportSheet() {
     const chunks = importer.chunkQuestionsForUpload(toUpload, { maxItems: 100, maxBytes: 1500000 });
     const btn = $('#startBulkBtn');
     bulkState.isUploading = true;
+    state.bulkUploadActive = true;
     btn.disabled = true;
 
     const progWrap = $('#bulkProgressWrap');
@@ -4491,6 +4587,7 @@ function openBulkImportSheet() {
     }
 
     bulkState.isUploading = false;
+    state.bulkUploadActive = false;
     btn.disabled = false;
     $('#bulkProgLabel').textContent = totalAdded > 0 ? 'ایمپورت با موفقیت تکمیل شد' : 'ایمپورت به پایان رسید';
 
@@ -4521,7 +4618,7 @@ function openLessonFormSheet(existingL) {
       <div class="form-group">
         <label class="form-label">درس</label>
         <select class="form-select" name="subjectId">
-          ${state.subjects.map(s => `<option value="${s.id}" ${s.id === l.subjectId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+          ${state.subjects.map(s => `<option value="${esc(s.id)}" ${s.id === l.subjectId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
         </select>
       </div>
       <div class="form-group"><label class="form-label">عنوان درسنامه</label><input class="form-input" name="title" value="${esc(l.title)}" required /></div>
@@ -4612,8 +4709,7 @@ async function bootstrapApp({ silent = false } = {}) {
   try {
     const data = await api('/api/bootstrap');
     if (data.tokenExpired && state.token) {
-      state.token = null;
-      localStorage.removeItem('resipro_token');
+      await clearSessionState({ clearOffline: true, navigateHomeIfAdmin: true });
       showToast('نشست کاربری شما منقضی شد؛ در صورت نیاز دوباره وارد شوید.');
     }
     state.meta = data.meta;
@@ -4633,17 +4729,69 @@ async function bootstrapApp({ silent = false } = {}) {
   }
 }
 
+let pendingSwReload = false;
+let swUpdateShownForWorker = null;
+
+function showSwUpdateToast(worker) {
+  if (!worker || swUpdateShownForWorker === worker) return;
+  swUpdateShownForWorker = worker;
+  const box = $('#toastContainer');
+  if (!box) return;
+  const existing = $('#swUpdateToast');
+  if (existing) existing.remove();
+
+  const el = document.createElement('div');
+  el.id = 'swUpdateToast';
+  el.className = 'toast info';
+  el.style.pointerEvents = 'auto';
+  el.style.gap = '10px';
+  el.innerHTML = `
+    <span class="material-symbols-rounded" style="font-size:20px;color:#38bdf8">refresh</span>
+    <span>نسخه جدید آماده است</span>
+    <button type="button" class="pill-btn" id="swApplyUpdateBtn" style="background:var(--accent);color:var(--on-accent, #fff);border:none;padding:4px 10px;font-size:0.74rem;cursor:pointer;">به‌روزرسانی</button>
+    <button type="button" class="icon-btn small" id="swDismissUpdateBtn" aria-label="بستن" style="width:24px;height:24px;min-width:24px;color:inherit;">
+      <span class="material-symbols-rounded" style="font-size:16px;">close</span>
+    </button>
+  `;
+  box.appendChild(el);
+
+  el.querySelector('#swDismissUpdateBtn')?.addEventListener('click', () => el.remove());
+  el.querySelector('#swApplyUpdateBtn')?.addEventListener('click', () => {
+    if (state.currentView === 'quiz-runner' || state.bulkUploadActive) {
+      showToast('ابتدا آزمون یا آپلود فعال را به پایان برسانید، سپس به‌روزرسانی کنید.', 'info');
+      return;
+    }
+    pendingSwReload = true;
+    el.remove();
+    worker.postMessage({ type: 'SKIP_WAITING' });
+  });
+}
+
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    const hadController = Boolean(navigator.serviceWorker.controller);
     let swRefreshing = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController || swRefreshing) return;
+      if (!pendingSwReload || swRefreshing) return;
+      if (state.currentView === 'quiz-runner' || state.bulkUploadActive) return;
       swRefreshing = true;
       window.location.reload();
     });
     navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
-      .then((reg) => { reg.update().catch(() => {}); })
+      .then((reg) => {
+        if (reg.waiting && navigator.serviceWorker.controller) {
+          showSwUpdateToast(reg.waiting);
+        }
+        reg.addEventListener('updatefound', () => {
+          const installing = reg.installing;
+          if (!installing) return;
+          installing.addEventListener('statechange', () => {
+            if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+              showSwUpdateToast(installing);
+            }
+          });
+        });
+        reg.update().catch(() => {});
+      })
       .catch(() => {});
   });
 }
