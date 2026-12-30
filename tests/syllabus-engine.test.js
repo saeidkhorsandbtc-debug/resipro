@@ -14,10 +14,10 @@ const {
   extractPersianExamYear,
   computeConceptPriority,
   getRoutedSubjectCodes
-} = require('./syllabus-engine');
+} = require('../public/syllabus-engine');
 
 const rawSyllabus = JSON.parse(
-  fs.readFileSync(path.join(__dirname, 'assets', 'aistudio', 'syllabus_cycle54_58ed0ca4.json'), 'utf8')
+  fs.readFileSync(path.join(__dirname, '..', 'public', 'assets', 'syllabus', 'syllabus_cycle54.json'), 'utf8')
 );
 const index = createSyllabusIndex(rawSyllabus);
 
@@ -66,6 +66,9 @@ test('closed-set routing maps internal -> INT+CARD and biostats -> EPID+STAT', (
   assert.deepEqual(getRoutedSubjectCodes('internal'), ['INT', 'CARD']);
   assert.deepEqual(getRoutedSubjectCodes('biostats'), ['EPID', 'STAT']);
   assert.deepEqual(getRoutedSubjectCodes('pediatrics'), ['PED']);
+  assert.equal(getRoutedSubjectCodes('toString').length, 19);
+  assert.equal(getRoutedSubjectCodes('constructor', 'constructor').length, 19);
+  assert.equal(getRoutedSubjectCodes('__proto__').length, 19);
 });
 
 test('autoTagRecordClosedSet enforces locked concept_id set and 0.85 confidence threshold', () => {

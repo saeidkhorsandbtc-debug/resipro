@@ -1,7 +1,16 @@
-const CACHE_NAME = 'resipro-v17-cache';
+const CACHE_NAME = 'resipro-v19-cache';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
+  '/boot.js',
+  '/fonts.css',
+  '/assets/fonts/vazirmatn-arabic.woff2',
+  '/assets/fonts/vazirmatn-latin.woff2',
+  '/assets/fonts/vazirmatn-latin-ext.woff2',
+  '/assets/fonts/ibm-plex-mono-500-latin.woff2',
+  '/assets/fonts/ibm-plex-mono-600-latin.woff2',
+  '/assets/fonts/ibm-plex-mono-700-latin.woff2',
+  '/assets/fonts/material-symbols-rounded.woff2',
   '/styles.css?v=5.2',
   '/icons.js?v=5.0',
   '/syllabus-engine.js?v=4.9',
@@ -12,7 +21,7 @@ const STATIC_ASSETS = [
   '/app.js?v=5.0',
   '/features.js?v=5.0',
   '/mnemonic.js?v=5.2',
-  '/assets/aistudio/syllabus_cycle54_58ed0ca4.json',
+  '/assets/syllabus/syllabus_cycle54.json',
   '/manifest.json',
   '/icon.svg',
   '/icon-192.png',
@@ -26,16 +35,37 @@ const STATIC_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => {})
+    caches.open(CACHE_NAME).then(async (cache) => {
+      const results = await Promise.allSettled(
+        STATIC_ASSETS.map(async (asset) => {
+          const res = await fetch(asset, { cache: 'reload' });
+          if (!res || !res.ok) {
+            throw new Error(`HTTP ${res ? res.status : 'NO_RESPONSE'} for ${asset}`);
+          }
+          await cache.put(asset, res);
+        })
+      );
+      results.forEach((r, idx) => {
+        if (r.status === 'rejected') {
+          console.warn('[sw] precache failed:', STATIC_ASSETS[idx], r.reason?.message || r.reason);
+        }
+      });
+    })
   );
-  self.skipWaiting();
+  // Do NOT call skipWaiting() unconditionally: wait for explicit user-triggered SKIP_WAITING message
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    ).then(() => self.clients.claim())
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
   );
 });
 
@@ -43,27 +73,34 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
 
-  const url = new URL(req.url);
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return;
+  }
 
-  // API requests: Network-first with clean offline fallback
-  if (url.pathname.startsWith('/api/')) {
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+
+  // Same-origin API requests: Network-only with clean offline 503 fallback (never cached)
+  if (url.origin === self.location.origin && url.pathname.startsWith('/api/')) {
     event.respondWith(
       fetch(req).catch(() =>
         new Response(JSON.stringify({ error: 'اتصال اینترنت برقرار نیست.' }), {
           status: 503,
-          headers: { 'Content-Type': 'application/json' }
+          headers: { 'Content-Type': 'application/json; charset=utf-8' }
         })
       )
     );
     return;
   }
 
-  // Same-origin HTML/JS/CSS/JSON app shell: Network-First so new versions ALWAYS appear immediately
+  // Same-origin HTML/JS/CSS/MJS/JSON app shell: Network-First so new versions appear immediately
   if (
     url.origin === self.location.origin &&
     (req.mode === 'navigate' ||
       url.pathname === '/' ||
-      /\.(html|js|css|json)$/i.test(url.pathname))
+      /\.(html|js|mjs|css|json)$/i.test(url.pathname))
   ) {
     event.respondWith(
       fetch(req, { cache: 'no-store' })
@@ -74,23 +111,38 @@ self.addEventListener('fetch', (event) => {
           }
           return res;
         })
-        .catch(() => caches.match(req).then((cached) => cached || caches.match('/index.html')))
+        .catch(async () => {
+          const cached = await caches.match(req);
+          if (cached) return cached;
+          // Only fall back to index.html for document navigations — never for JS/CSS/JSON requests
+          if (req.mode === 'navigate' || url.pathname === '/') {
+            const shell = await caches.match('/index.html');
+            if (shell) return shell;
+          }
+          return new Response('Offline', {
+            status: 503,
+            statusText: 'Service Unavailable',
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+          });
+        })
     );
     return;
   }
 
-  // Fonts, icons, illustrations: Stale-While-Revalidate
+  // Same-origin static media (fonts, icons, illustrations): Stale-While-Revalidate
+  if (url.origin !== self.location.origin) return;
+
   event.respondWith(
     caches.match(req).then((cached) => {
       const fetchPromise = fetch(req)
         .then((res) => {
-          if (res && res.status === 200 && (url.origin === self.location.origin || url.hostname.includes('fonts.'))) {
+          if (res && res.status === 200) {
             const clone = res.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
           }
           return res;
         })
-        .catch(() => cached);
+        .catch(() => cached || Response.error());
       return cached || fetchPromise;
     })
   );

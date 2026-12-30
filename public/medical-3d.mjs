@@ -574,6 +574,7 @@ class SharedMedical3DEngine {
     this.resizeObserver = null;
 
     this.rafId = 0;
+    this.timerId = 0;
     this.isRunning = false;
     this.contextLost = false;
     this.lastTs = 0;
@@ -633,17 +634,19 @@ class SharedMedical3DEngine {
     this.neuralField = new NeuralParticleField(isMobile ? 54 : 88);
     this.neuralField.applyTheme(this.theme);
 
-    canvas.addEventListener('webglcontextlost', (e) => {
+    this._onContextLost = (e) => {
       e.preventDefault();
       this.contextLost = true;
       this.stopLoop();
       this._setFallbackState(false);
-    });
-    canvas.addEventListener('webglcontextrestored', () => {
+    };
+    this._onContextRestored = () => {
       this.contextLost = false;
       this.resize();
       this.syncLifecycle();
-    });
+    };
+    canvas.addEventListener('webglcontextlost', this._onContextLost);
+    canvas.addEventListener('webglcontextrestored', this._onContextRestored);
 
     this._bindGlobalListeners();
     this.resize();
@@ -654,18 +657,22 @@ class SharedMedical3DEngine {
     if (this._globalListenersBound) return;
     this._globalListenersBound = true;
 
-    window.addEventListener('resize', () => this.resize(), { passive: true });
-    document.addEventListener('visibilitychange', () => {
+    this._onResize = () => this.resize();
+    this._onVisibilityChange = () => {
       this.isTabVisible = !document.hidden;
       this.syncLifecycle();
-    });
-    window.addEventListener('pointermove', (e) => {
+    };
+    this._onPointerMove = (e) => {
       if (!this.isRunning || !this.motionEnabled) return;
       const w = Math.max(1, window.innerWidth);
       const h = Math.max(1, window.innerHeight);
       this.pointerNdcX = (e.clientX / w) * 2 - 1;
       this.pointerNdcY = -((e.clientY / h) * 2 - 1);
-    }, { passive: true });
+    };
+
+    window.addEventListener('resize', this._onResize, { passive: true });
+    document.addEventListener('visibilitychange', this._onVisibilityChange);
+    window.addEventListener('pointermove', this._onPointerMove, { passive: true });
 
     if (typeof ResizeObserver === 'function' && this.backdropHost) {
       this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -846,7 +853,7 @@ class SharedMedical3DEngine {
       this.isTabVisible &&
       this.motionEnabled &&
       this.currentView === 'home' &&
-      (Boolean(this.neuralField) || this._hasAnyVisibleSlot())
+      (this._hasAnyVisibleSlot() || (Boolean(this.neuralField) && this.backdropHost && this.backdropHost.isConnected))
     );
   }
 
@@ -874,8 +881,11 @@ class SharedMedical3DEngine {
     this.isRunning = false;
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
-      clearTimeout(this.rafId);
       this.rafId = 0;
+    }
+    if (this.timerId) {
+      clearTimeout(this.timerId);
+      this.timerId = 0;
     }
   }
 
@@ -883,27 +893,42 @@ class SharedMedical3DEngine {
     try {
       const gl = this.renderer.getContext();
       if (!gl || typeof gl.fenceSync !== 'function') {
-        this.rafId = window.setTimeout(cb, 80);
+        this.timerId = window.setTimeout(() => {
+          this.timerId = 0;
+          cb();
+        }, 80);
         return;
       }
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
       const poll = () => {
-        if (!this.isRunning) {
-          if (sync) gl.deleteSync(sync);
-          return;
-        }
-        const st = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
-        if (st === gl.UNSIGNALED) {
-          this.rafId = window.setTimeout(poll, 6);
-        } else {
-          if (sync) gl.deleteSync(sync);
-          this.rafId = window.setTimeout(cb, 80);
+        this.timerId = 0;
+        try {
+          if (!this.isRunning) {
+            if (sync) gl.deleteSync(sync);
+            return;
+          }
+          const st = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
+          if (st === gl.UNSIGNALED) {
+            this.timerId = window.setTimeout(poll, 6);
+          } else {
+            if (sync) gl.deleteSync(sync);
+            this.timerId = window.setTimeout(() => {
+              this.timerId = 0;
+              cb();
+            }, 80);
+          }
+        } catch {
+          try { if (sync) gl.deleteSync(sync); } catch {}
+          this.stopLoop();
         }
       };
-      this.rafId = window.setTimeout(poll, 6);
+      this.timerId = window.setTimeout(poll, 6);
     } catch {
-      this.rafId = window.setTimeout(cb, 80);
+      this.timerId = window.setTimeout(() => {
+        this.timerId = 0;
+        cb();
+      }, 80);
     }
   }
 
@@ -1003,6 +1028,16 @@ class SharedMedical3DEngine {
   dispose() {
     this.stopLoop();
     this.clearSlots();
+    if (this._globalListenersBound) {
+      if (this._onResize) window.removeEventListener('resize', this._onResize);
+      if (this._onVisibilityChange) document.removeEventListener('visibilitychange', this._onVisibilityChange);
+      if (this._onPointerMove) window.removeEventListener('pointermove', this._onPointerMove);
+      this._globalListenersBound = false;
+    }
+    if (this.backdropCanvas) {
+      if (this._onContextLost) this.backdropCanvas.removeEventListener('webglcontextlost', this._onContextLost);
+      if (this._onContextRestored) this.backdropCanvas.removeEventListener('webglcontextrestored', this._onContextRestored);
+    }
     this.neuralField?.dispose();
     this.neuralField = null;
     this.resizeObserver?.disconnect();
@@ -1017,16 +1052,18 @@ window.Resident3DIcon = Resident3DIcon;
 window.Medical3D = Medical3DEngine;
 
 // Auto-mount if home is already rendered when module finishes loading
-if (document.readyState !== 'loading') {
-  const homeEl = document.getElementById('view-home');
-  if (homeEl && homeEl.classList.contains('active') && homeEl.children.length > 0) {
-    Medical3DEngine.mountHomeSlots(homeEl);
-  }
-} else {
-  document.addEventListener('DOMContentLoaded', () => {
+function safeAutoMount() {
+  try {
     const homeEl = document.getElementById('view-home');
     if (homeEl && homeEl.classList.contains('active') && homeEl.children.length > 0) {
       Medical3DEngine.mountHomeSlots(homeEl);
     }
-  });
+  } catch (err) {
+    console.warn('Medical3D auto-mount failed:', err);
+  }
+}
+if (document.readyState !== 'loading') {
+  safeAutoMount();
+} else {
+  document.addEventListener('DOMContentLoaded', safeAutoMount);
 }

@@ -4,13 +4,14 @@
   "description": "نرم‌افزار جامع و هوشمند آزمون دستیاری پزشکی (دوره ۵۴) — نسخه ۲.۰ با PostgreSQL و پشتیبانی ۵۰۰۰+ سوال",
   "main": "server.js",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   },
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "build": "node --check server.js && node --check db/pool.js && node --check db/schema.js && node --check data/seed.js && node --check data/features-seed.js && node --check lib/analytics-engine.js && node --check lib/ai-question-engine.js && node --check lib/mnemonic-engine.js && node --check public/question-importer.js && node --check public/mnemonic.js",
-    "lint": "node --check server.js && node --check db/pool.js && node --check db/schema.js && node --check data/seed.js && node --check data/features-seed.js && node --check lib/analytics-engine.js && node --check lib/ai-question-engine.js && node --check lib/mnemonic-engine.js && node --check public/question-importer.js && node --check public/icons.js && node --check public/medical-3d.mjs && node --check public/app.js && node --check public/features.js && node --check public/mnemonic.js"
+    "test": "node --test db/*.test.js lib/*.test.js tests/*.test.js",
+    "build": "node --check loader.cjs && node --check server.js && node --check db/pool.js && node --check db/schema.js && node --check data/seed.js && node --check data/features-seed.js && node --check lib/server-runtime.js && node --check lib/analytics-engine.js && node --check lib/ai-question-engine.js && node --check lib/mnemonic-engine.js && node --check public/boot.js && node --check public/sw.js && node --check public/icons.js && node --check public/syllabus-engine.js && node --check public/question-importer.js && node --check public/medical-3d.mjs && node --check public/app.js && node --check public/features.js && node --check public/mnemonic.js",
+    "lint": "node --check loader.cjs && node --check server.js && node --check db/pool.js && node --check db/schema.js && node --check data/seed.js && node --check data/features-seed.js && node --check lib/server-runtime.js && node --check lib/analytics-engine.js && node --check lib/ai-question-engine.js && node --check lib/mnemonic-engine.js && node --check public/boot.js && node --check public/sw.js && node --check public/icons.js && node --check public/syllabus-engine.js && node --check public/question-importer.js && node --check public/medical-3d.mjs && node --check public/app.js && node --check public/features.js && node --check public/mnemonic.js"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",

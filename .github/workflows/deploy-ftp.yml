@@ -32,21 +32,24 @@ jobs:
             ${{ runner.os }}-npm-
 
       - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+        run: npm ci
 
       - name: Validate & build project
         run: npm run build
+
+      - name: Run unit tests
+        run: npm test
 
       - name: Trigger Phusion Passenger auto-restart
         run: |
           mkdir -p tmp
           printf '%s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')-${GITHUB_SHA}" > tmp/restart.txt
 
+      # NOTE: node_modules is excluded from FTP upload for speed/compatibility.
+      # Whenever package.json/package-lock.json dependencies change (including `three`
+      # served at /vendor/three from node_modules/three/build), run `npm ci --omit=dev`
+      # (or `npm install --omit=dev`) inside the cPanel Node.js App Manager / SSH shell
+      # before restarting Passenger.
       - name: Deploy files to cPanel via FTP/FTPS
         uses: SamKirkland/FTP-Deploy-Action@v4.3.5
         with:
@@ -54,6 +57,8 @@ jobs:
           username: ${{ secrets.FTP_USERNAME }}
           password: ${{ secrets.FTP_PASSWORD }}
           protocol: ftps
+          # Kept loose for shared cPanel FTP certificate hostname mismatch.
+          # Switch to strict if secrets.FTP_SERVER matches the hosting server's TLS certificate hostname.
           security: loose
           local-dir: ./
           server-dir: ./
@@ -63,12 +68,19 @@ jobs:
             .github/**
             **/node_modules/**
             .env
-            .env.local
-            .env.*.local
-            .env.production
+            .env.*
             .aistudio/**
             .playwright-cli/**
             .cache/**
+            src/**
+            tests/**
+            **/*.test.js
+            name-branding.md
+            metadata.json
+            render.yaml
+            README.md
+            bun.lock
+            favicon.ico
             **/*.log
             **/*.tmp
             **/*.swp

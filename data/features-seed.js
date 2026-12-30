@@ -830,7 +830,7 @@ const CAPSULES = [
       'سولفات منیزیم داروی ضدتشنج است نه کاهنده اصلی فشار خون.',
       'اولین علامت مسمومیت با منیزیم از بین رفتن رفلکس‌های تاندونی عمقی (DTR) است.'
     ],
-    embeddedQuestionId: 'q-ob-1'
+    embeddedQuestionId: 'q-obgyn-1'
   },
   {
     id: 'cap-inf-meningitis',
@@ -1035,7 +1035,7 @@ const RESIDENCY_STAGE_BLUEPRINTS = [
   { stage: 12, title: 'مرحله ۱۲: چشم‌پزشکی و گوش و حلق و بینی', subjects: ['ophthalmology', 'ent'], free: false, durationMin: 25, targetQ: 20, syllabus: 'وگان و دینگر: گلوکوم حاد، سرگیجه و اوتیت' },
   { stage: 13, title: 'مرحله ۱۳: پوست، فارماکولوژی و پاتولوژی', subjects: ['dermatology', 'pharmacology', 'pathology'], free: false, durationMin: 30, targetQ: 25, syllabus: 'کاتزونگ ۱۳ + رابینز ۱۱ + اورژانس‌های پوستی' },
   { stage: 14, title: 'مرحله ۱۴: آمار و اپیدمیولوژی + اخلاق پزشکی', subjects: ['biostats', 'ethics'], free: false, durationMin: 20, targetQ: 15, syllabus: 'گوردیس: حساسیت/ویژگی، NNT، آزمون‌های آماری و اخلاق' },
-  { stage: 15, title: 'مرحله ۱۵: جمع‌بندی کامل مینورها (۱۲ درس)', subjects: ['neurology', 'psychiatry', 'urology', 'biostats', 'pathology'], free: false, durationMin: 40, targetQ: 35, syllabus: 'پوشش کامل ۳۸.۵٪ دروس مینور با ضریب بالا' },
+  { stage: 15, title: 'مرحله ۱۵: جمع‌بندی کامل مینورها (۱۲ درس)', subjects: ['neurology', 'psychiatry', 'urology', 'orthopedics', 'radiology', 'ophthalmology', 'ent', 'dermatology', 'pharmacology', 'pathology', 'biostats', 'ethics'], free: false, durationMin: 40, targetQ: 35, syllabus: 'پوشش کامل ۳۸.۵٪ دروس مینور با ضریب بالا' },
   { stage: 16, title: 'مرحله ۱۶: آزمون ویژه تغییرات منابع دوره ۵۴', subjects: ['internal', 'surgery', 'neurology', 'psychiatry', 'urology'], free: true, durationMin: 30, targetQ: 25, syllabus: 'فقط نکات جدید هریسون ۲۲، لارنس ۷، امینوف ۱۱ و سیم‌فروش ۴' },
   { stage: 17, title: 'مرحله ۱۷: جامع اول (شبیه‌ساز وزنی ۵۰٪)', subjects: ['all'], free: false, durationMin: 60, targetQ: 50, syllabus: 'ترکیب وزنی ۱۷ درس با نمره منفی (+۳ / -۱)' },
   { stage: 18, title: 'مرحله ۱۸: جامع دوم (تحلیل تله‌های طراح)', subjects: ['all'], free: false, durationMin: 60, targetQ: 50, syllabus: 'سوالات چالشی و دام‌دار ادوار ۵۰ تا ۵۳' },

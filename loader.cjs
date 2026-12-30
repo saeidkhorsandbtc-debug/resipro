@@ -28,7 +28,7 @@ async function bootstrap() {
     }
   } catch (err) {
     console.error('❌ Failed to bootstrap server.js via loader.cjs:', err);
-    process.exitCode = 1;
+    process.exit(1);
   }
 }
 

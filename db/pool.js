@@ -5,19 +5,126 @@ let pgliteInstance = null;
 let initPromise = null;
 let mode = (process.env.DATABASE_URL || '').trim() ? 'postgres' : 'pglite';
 
-function readDbEnvConfig() {
-  const connectionString = String(process.env.DATABASE_URL || '').trim();
-  const useSsl =
-    String(process.env.PG_SSL || '').trim().toLowerCase() === 'true' ||
-    Boolean(connectionString && /sslmode=require|neon\.tech|supabase\.co|render\.com/i.test(connectionString));
-  const maxPool = Math.max(1, Number(process.env.PG_POOL_MAX) || 10);
-  return { connectionString, useSsl, maxPool };
+function parsePoolMax(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 10;
+  return Math.min(100, Math.max(1, Math.floor(n)));
+}
+
+function readDbEnvConfig(env = process.env) {
+  const connectionString = String(env.DATABASE_URL || '').trim();
+  const isProduction = String(env.NODE_ENV || '').trim().toLowerCase() === 'production';
+  const pgSslRaw = String(env.PG_SSL || '').trim().toLowerCase();
+  const rejectRaw = String(env.PG_SSL_REJECT_UNAUTHORIZED || '').trim().toLowerCase();
+
+  let sslModeFromUrl = '';
+  if (connectionString) {
+    try {
+      const parsed = new URL(connectionString);
+      sslModeFromUrl = String(parsed.searchParams.get('sslmode') || '').trim().toLowerCase();
+    } catch {
+      const m = connectionString.match(/[?&]sslmode=([^&]+)/i);
+      if (m) sslModeFromUrl = decodeURIComponent(m[1]).trim().toLowerCase();
+    }
+  }
+
+  let useSsl = false;
+  let rejectUnauthorized = rejectRaw !== 'false';
+
+  if (pgSslRaw === 'false') {
+    useSsl = false;
+  } else if (pgSslRaw === 'true') {
+    useSsl = true;
+  } else if (sslModeFromUrl === 'disable') {
+    useSsl = false;
+  } else if (sslModeFromUrl === 'no-verify') {
+    useSsl = true;
+    if (rejectRaw !== 'true') rejectUnauthorized = false;
+  } else if (
+    ['require', 'verify-ca', 'verify-full', 'prefer'].includes(sslModeFromUrl) ||
+    Boolean(connectionString && /neon\.tech|supabase\.co|render\.com/i.test(connectionString))
+  ) {
+    useSsl = true;
+  }
+
+  const ssl = useSsl ? { rejectUnauthorized } : false;
+  const maxPool = parsePoolMax(env.PG_POOL_MAX);
+  return { connectionString, isProduction, useSsl, rejectUnauthorized, ssl, maxPool };
 }
 
 function isMultiStatement(sql, params) {
   if (params && params.length > 0) return false;
-  const trimmed = String(sql || '').trim().replace(/;+\s*$/, '');
-  return trimmed.includes(';');
+  const text = String(sql || '');
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let sawSemicolon = false;
+  let hasContentAfterSemicolon = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'" && next === "'") {
+        i++;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"' && next === '"') {
+        i++;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+
+    if (ch === '-' && next === '-') {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      if (sawSemicolon) hasContentAfterSemicolon = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      if (sawSemicolon) hasContentAfterSemicolon = true;
+      continue;
+    }
+    if (ch === ';') {
+      if (sawSemicolon && hasContentAfterSemicolon) return true;
+      sawSemicolon = true;
+      continue;
+    }
+    if (sawSemicolon && !/\s/.test(ch)) {
+      hasContentAfterSemicolon = true;
+      return true;
+    }
+  }
+  return false;
 }
 
 function normalizeResult(res) {
@@ -61,14 +168,21 @@ async function ensureBackend() {
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
-    const { connectionString, useSsl, maxPool } = readDbEnvConfig();
+    const { connectionString, isProduction, ssl, maxPool } = readDbEnvConfig();
+
+    if (!connectionString && isProduction) {
+      throw new Error('DATABASE_URL must be configured when NODE_ENV=production. Refusing to fall back to ephemeral in-memory PGlite.');
+    }
+
     if (connectionString) {
       const candidate = new Pool({
         connectionString,
-        ssl: useSsl ? { rejectUnauthorized: false } : false,
+        ssl,
         max: maxPool,
         idleTimeoutMillis: 30000,
-        connectionTimeoutMillis: 8000
+        connectionTimeoutMillis: 8000,
+        statement_timeout: 30000,
+        query_timeout: 30000
       });
       candidate.on('error', (err) => {
         console.error('PostgreSQL unexpected idle client error:', err.message);
@@ -79,8 +193,8 @@ async function ensureBackend() {
         mode = 'postgres';
         return;
       } catch (err) {
-        console.warn(`⚠️ External PostgreSQL unavailable (${err.message}). Falling back to embedded PGlite.`);
         await candidate.end().catch(() => {});
+        throw new Error(`External PostgreSQL connection failed (${err.message}). Refusing to fall back to ephemeral in-memory PGlite when DATABASE_URL is set.`);
       }
     }
 
@@ -88,7 +202,12 @@ async function ensureBackend() {
     await createPglite();
   })();
 
-  return initPromise;
+  try {
+    return await initPromise;
+  } catch (err) {
+    initPromise = null;
+    throw err;
+  }
 }
 
 async function query(text, params) {
@@ -139,9 +258,14 @@ const pool = {
     return wrapPgliteExecutor(db);
   },
   async end() {
-    if (pgPool) await pgPool.end();
-    if (pgliteInstance) await pgliteInstance.close();
+    const activePg = pgPool;
+    const activePglite = pgliteInstance;
+    pgPool = null;
+    pgliteInstance = null;
+    initPromise = null;
+    if (activePg) await activePg.end();
+    if (activePglite) await activePglite.close();
   }
 };
 
-module.exports = { pool, query, withTransaction, getDbMode };
+module.exports = { pool, query, withTransaction, getDbMode, readDbEnvConfig, isMultiStatement };

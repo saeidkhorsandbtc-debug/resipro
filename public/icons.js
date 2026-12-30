@@ -435,11 +435,20 @@
 
   const SUBJECT_IDS = Object.keys(SUBJECT_TONE);
 
+  function sanitizeClassTokens(val) {
+    return String(val ?? '')
+      .split(/\s+/)
+      .filter((tok) => /^[a-zA-Z0-9_-]+$/.test(tok))
+      .join(' ');
+  }
+
   function medIcon(name, opts = {}) {
     const key = ICON_PATHS[name] ? name : 'specialties';
     const size = Number(opts.size) || 22;
-    const anim = opts.anim !== undefined ? opts.anim : (DEFAULT_ANIM[key] || (key.startsWith('sub-') ? 'subject' : 'pulse'));
-    const extraCls = opts.cls ? ` ${opts.cls}` : '';
+    const rawAnim = opts.anim !== undefined ? opts.anim : (DEFAULT_ANIM[key] || (key.startsWith('sub-') ? 'subject' : 'pulse'));
+    const anim = sanitizeClassTokens(rawAnim);
+    const cleanCls = sanitizeClassTokens(opts.cls);
+    const extraCls = cleanCls ? ` ${cleanCls}` : '';
     const animCls = anim ? ` ico-anim-${anim}` : '';
     return `<svg class="med-ico${animCls}${extraCls}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">${ICON_PATHS[key]}</svg>`;
   }

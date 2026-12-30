@@ -14,11 +14,12 @@ const {
   resolveFrontendPaths,
   resolveListenConfig,
   resolveJwtSecret,
+  resolveBaseUrl,
   getPaymentConfig,
   safeSecretEqual
 } = require('./lib/server-runtime');
 
-const { query, withTransaction } = require('./db/pool');
+const { pool, query, withTransaction, getDbMode } = require('./db/pool');
 const { initDatabase, getTehranDateString, getServerSyllabusIndex } = require('./db/schema');
 const { computeStemHash } = require('./data/seed');
 const {
@@ -38,6 +39,7 @@ const {
   CONCEPT_ID_REGEX,
   REVIEW_CONFIDENCE_THRESHOLD,
   VALID_REVIEW_STATUSES,
+  SUBJECT_CODE_TO_DB_ID,
   validateConceptIds,
   autoTagRecordClosedSet,
   determineReviewStatus,
@@ -110,23 +112,38 @@ function resolveRecordTaxonomy(input, { strictExplicit = false } = {}) {
 }
 
 const app = express();
-app.set('trust proxy', 1);
+const rawTrustProxy = String(process.env.TRUST_PROXY ?? '1').trim().toLowerCase();
+const trustProxyValue = rawTrustProxy === 'false' || rawTrustProxy === '0'
+  ? false
+  : (rawTrustProxy === 'true'
+    ? true
+    : (/^\d+$/.test(rawTrustProxy) ? Number(rawTrustProxy) : 1));
+app.set('trust proxy', trustProxyValue);
 
 const FRONTEND_PATHS = resolveFrontendPaths(__dirname);
-const { secret: JWT_SECRET, ephemeral: JWT_SECRET_EPHEMERAL } = resolveJwtSecret(process.env);
+const { secret: JWT_SECRET, ephemeral: JWT_SECRET_EPHEMERAL, weak: JWT_SECRET_WEAK } = resolveJwtSecret(process.env);
 if (JWT_SECRET_EPHEMERAL) {
   console.warn('⚠️ JWT_SECRET is not set in environment; using an ephemeral signing key for this process.');
+} else if (JWT_SECRET_WEAK) {
+  console.warn('⚠️ JWT_SECRET is shorter than 32 bytes; use a strong secret (>=32 bytes) before production.');
 }
+
+// Precomputed dummy bcrypt hash to equalize login response time when user is not found
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync(crypto.randomBytes(32).toString('hex'), 10);
 
 function getAdminMasterCode() {
   return String(process.env.ADMIN_MASTER_CODE || '').trim();
 }
 
-function getAdminPhones() {
-  return String(process.env.ADMIN_PHONES || '')
-    .split(',')
-    .map(s => normalizePhone(s))
-    .filter(Boolean);
+function auditLog(action, req, details = {}) {
+  console.info('[AUDIT]', JSON.stringify({
+    ts: new Date().toISOString(),
+    action,
+    actorId: req?.user?.id || null,
+    actorRole: req?.user?.role || null,
+    ip: req?.ip || null,
+    ...details
+  }));
 }
 
 function isDemoModeEnabled() {
@@ -189,8 +206,52 @@ function sanitizeImageUrl(url) {
   if (!url) return null;
   const s = String(url).trim();
   if (!s) return null;
-  if (/^https?:\/\//i.test(s) || s.startsWith('/')) return s.slice(0, 1000);
+  if (/^https?:\/\//i.test(s) || /^\/(?!\/)/.test(s)) return s.slice(0, 1000);
   return null;
+}
+
+function escapeLike(input, maxLen = 120) {
+  const s = String(input || '').trim().slice(0, maxLen);
+  return s.replace(/[\\%_]/g, '\\$&');
+}
+
+function parseStrictInt(raw, min, max) {
+  let n;
+  if (typeof raw === 'number') {
+    n = raw;
+  } else if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+    n = Number(raw.trim());
+  } else {
+    return null;
+  }
+  if (!Number.isInteger(n) || n < min || n > max) return null;
+  return n;
+}
+
+function parseStrictChoiceIndex(raw) {
+  return parseStrictInt(raw, 0, 3);
+}
+
+const TTL_CACHE = new Map();
+const CATALOG_CACHE_TTL_MS = 60 * 1000;
+
+function getCachedValue(key) {
+  const entry = TTL_CACHE.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    TTL_CACHE.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCachedValue(key, value, ttlMs = CATALOG_CACHE_TTL_MS) {
+  TTL_CACHE.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
+function invalidateCatalogCaches() {
+  TTL_CACHE.delete('syllabus_stats_base');
+  TTL_CACHE.delete('features_catalog_base');
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 20000) {
@@ -334,17 +395,48 @@ async function getUserStats(userId) {
 }
 
 // ================= Middleware =================
+const isProduction = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
 app.use(helmet({
-  contentSecurityPolicy: false,
-  crossOriginEmbedderPolicy: false
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      fontSrc: ["'self'", 'data:'],
+      imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+      mediaSrc: ["'self'", 'blob:', 'data:'],
+      connectSrc: ["'self'"],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      frameAncestors: ["'none'"],
+      workerSrc: ["'self'", 'blob:'],
+      upgradeInsecureRequests: null
+    }
+  },
+  crossOriginEmbedderPolicy: false,
 }));
 app.use(compression());
 const allowedCorsOrigins = String(process.env.CORS_ORIGIN || '')
   .split(',')
   .map(o => o.trim())
   .filter(Boolean);
-app.use(cors(allowedCorsOrigins.length > 0 ? { origin: allowedCorsOrigins } : undefined));
-app.use(express.json({ limit: '10mb' }));
+app.use(cors(
+  allowedCorsOrigins.length > 0
+    ? { origin: allowedCorsOrigins }
+    : (isProduction ? { origin: false } : undefined)
+));
+const defaultJsonParser = express.json({ limit: '512kb' });
+const largeJsonParser = express.json({ limit: '10mb' });
+const LARGE_JSON_ROUTES = new Set([
+  '/api/admin/questions/bulk',
+  '/api/mnemonic/transcribe-audio'
+]);
+app.use((req, res, next) => {
+  if (req.method === 'POST' && LARGE_JSON_ROUTES.has(req.path)) {
+    return largeJsonParser(req, res, next);
+  }
+  return defaultJsonParser(req, res, next);
+});
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -352,6 +444,22 @@ const authLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'تعداد تلاش‌های احراز هویت بیش از حد مجاز است. لطفاً ۱۵ دقیقه دیگر تلاش کنید.' }
+});
+
+const publicReadLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'تعداد درخواست‌ها در دقیقه بیش از حد مجاز است. کمی صبر کنید.' }
+});
+
+const quizGenLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'تعداد درخواست‌های ساخت آزمون در دقیقه بیش از حد مجاز است. کمی صبر کنید.' }
 });
 
 const aiLimiter = rateLimit({
@@ -370,12 +478,36 @@ const mnemonicLimiter = rateLimit({
   message: { error: 'تعداد درخواست‌های سرواژه‌ساز هوشمند در دقیقه به سقف رسید. لطفاً چند لحظه بعد تلاش کنید.' }
 });
 
+const audioLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 6,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'تعداد درخواست‌های تبدیل صدا به متن در دقیقه به سقف رسید. لطفاً چند لحظه بعد تلاش کنید.' }
+});
+
 const adminBatchLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 400,
+  max: 120,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'سقف درخواست‌های دسته‌ای ادمین در ۱۵ دقیقه به پایان رسید. کمی صبر کنید.' }
+});
+
+const adminAiBatchLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'سقف درخواست‌های برچسب‌گذاری هوشمند در ۱۵ دقیقه به پایان رسید. کمی صبر کنید.' }
+});
+
+const adminDestructiveLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'تعداد عملیات‌های حذف گروهی در ۱۵ دقیقه به سقف رسید.' }
 });
 
 const paymentLimiter = rateLimit({
@@ -394,20 +526,30 @@ async function optionalAuth(req, res, next) {
     req.user = null;
     return next();
   }
+  let payload;
   try {
-    const payload = jwt.verify(token, JWT_SECRET);
-    const { rows } = await query('SELECT * FROM users WHERE id = $1', [payload.id]);
+    payload = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+  } catch {
+    req.user = null;
+    req.tokenExpired = true;
+    return next();
+  }
+  try {
+    const { rows } = await query(
+      'SELECT id, name, phone, role, vip_until, streak, last_active_date, xp, created_at FROM users WHERE id = $1',
+      [payload.id]
+    );
     if (rows[0]) {
       req.user = rows[0];
     } else {
       req.user = null;
       req.tokenExpired = true;
     }
-  } catch {
-    req.user = null;
-    req.tokenExpired = true;
+    return next();
+  } catch (err) {
+    console.error('Auth DB lookup error:', err.message);
+    return res.status(503).json({ error: 'خطای موقت در بررسی حساب کاربری. لطفاً دوباره تلاش کنید.' });
   }
-  next();
 }
 
 function requireAuth(req, res, next) {
@@ -435,10 +577,23 @@ function requireAdmin(req, res, next) {
 app.get('/api/health', async (req, res) => {
   try {
     await query('SELECT 1');
+    const dbMode = getDbMode();
     const payCfg = getPaymentConfig(process.env);
-    res.json({ status: 'ok', version: '2.0.0', db: 'connected', paymentMode: payCfg.mode });
+    const hasDatabaseUrl = Boolean(String(process.env.DATABASE_URL || '').trim());
+    const isProd = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+    if ((hasDatabaseUrl || isProd) && dbMode !== 'postgres') {
+      return res.status(503).json({
+        ok: false,
+        status: 'degraded',
+        db: 'degraded',
+        dbMode,
+        paymentMode: payCfg.mode
+      });
+    }
+    res.json({ ok: true, status: 'ok', version: '2.0.0', db: 'connected', dbMode, paymentMode: payCfg.mode });
   } catch (err) {
-    res.status(503).json({ status: 'error', db: 'disconnected', message: err.message });
+    console.error('Health check failed:', err.message);
+    res.status(503).json({ ok: false, status: 'error', db: 'disconnected', dbMode: getDbMode() });
   }
 });
 
@@ -460,6 +615,8 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
       return res.status(400).json({ error: 'رمز عبور باید بین ۶ تا ۱۰۰ کاراکتر باشد.' });
     }
 
+    const passwordHash = await bcrypt.hash(password, 10);
+
     const result = await withTransaction(async (client) => {
       const existing = await client.query('SELECT id FROM users WHERE phone = $1', [phone]);
       if (existing.rows.length > 0) {
@@ -468,29 +625,36 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
         throw err;
       }
 
-      let role = getAdminPhones().includes(phone) ? 'admin' : 'user';
+      // Public registration MUST always start as 'user' with no VIP (never auto-promote via ADMIN_PHONES)
+      let role = 'user';
       let adminGrantedByCode = false;
+      let usedMasterCode = false;
+      let usedInviteCode = null;
 
       if (adminCode) {
         const masterCode = getAdminMasterCode();
         const isMaster = safeSecretEqual(adminCode, masterCode);
-        const codeRes = await client.query(
-          `UPDATE admin_codes SET used_count = used_count + 1
-           WHERE code = $1 AND active = TRUE AND used_count < max_uses
-           RETURNING code`,
-          [adminCode]
-        );
-        if (codeRes.rows.length === 0 && !isMaster) {
-          const err = new Error('کد فعال‌سازی ادمین نامعتبر یا منقضی شده است.');
-          err.status = 400;
-          throw err;
+        if (!isMaster) {
+          const codeRes = await client.query(
+            `UPDATE admin_codes SET used_count = used_count + 1
+             WHERE UPPER(code) = $1 AND active = TRUE AND used_count < max_uses
+             RETURNING code`,
+            [adminCode.toUpperCase()]
+          );
+          if (codeRes.rows.length === 0) {
+            const err = new Error('کد فعال‌سازی ادمین نامعتبر یا منقضی شده است.');
+            err.status = 400;
+            throw err;
+          }
+          usedInviteCode = codeRes.rows[0].code;
+        } else {
+          usedMasterCode = true;
         }
         role = 'admin';
         adminGrantedByCode = true;
       }
 
       const id = 'u-' + crypto.randomBytes(6).toString('hex');
-      const passwordHash = bcrypt.hashSync(password, 10);
       const vipUntil = role === 'admin' ? new Date(Date.now() + 365 * 86400000).toISOString() : null;
       const today = getTehranDateString();
 
@@ -500,8 +664,16 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
          RETURNING *`,
         [id, name, phone, passwordHash, role, vipUntil, today]
       );
-      return { user: rows[0], adminGrantedByCode };
+      return { user: rows[0], adminGrantedByCode, usedMasterCode, usedInviteCode };
     });
+
+    if (result.adminGrantedByCode) {
+      auditLog('admin_promoted_register', req, {
+        targetUserId: result.user.id,
+        viaMaster: result.usedMasterCode,
+        inviteCode: result.usedInviteCode
+      });
+    }
 
     const token = signToken(result.user);
     res.status(201).json({
@@ -513,7 +685,7 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
         : 'ثبت‌نام با موفقیت انجام شد!'
     });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در ثبت‌نام.' });
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'خطا در ثبت‌نام.' });
   }
 });
 
@@ -524,7 +696,9 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
 
     const { rows } = await query('SELECT * FROM users WHERE phone = $1', [phone]);
     const user = rows[0];
-    if (!user || !bcrypt.compareSync(password, user.password_hash)) {
+    const hashToCompare = user ? user.password_hash : DUMMY_PASSWORD_HASH;
+    const passwordMatches = await bcrypt.compare(password, hashToCompare);
+    if (!user || !passwordMatches) {
       return res.status(401).json({ error: 'شماره موبایل یا رمز عبور نادرست است.' });
     }
 
@@ -565,19 +739,23 @@ app.post('/api/auth/unlock-admin', authLimiter, requireAuth, async (req, res) =>
       });
     }
 
-    const updatedUser = await withTransaction(async (client) => {
+    const { updatedUser, usedMasterCode, usedInviteCode } = await withTransaction(async (client) => {
       const masterCode = getAdminMasterCode();
       const isMaster = safeSecretEqual(code, masterCode);
-      const codeRes = await client.query(
-        `UPDATE admin_codes SET used_count = used_count + 1
-         WHERE code = $1 AND active = TRUE AND used_count < max_uses
-         RETURNING code`,
-        [code]
-      );
-      if (codeRes.rows.length === 0 && !isMaster) {
-        const err = new Error('کد وارد شده نامعتبر یا ظرفیت استفاده از آن تکمیل شده است.');
-        err.status = 403;
-        throw err;
+      let inviteCode = null;
+      if (!isMaster) {
+        const codeRes = await client.query(
+          `UPDATE admin_codes SET used_count = used_count + 1
+           WHERE UPPER(code) = $1 AND active = TRUE AND used_count < max_uses
+           RETURNING code`,
+          [code.toUpperCase()]
+        );
+        if (codeRes.rows.length === 0) {
+          const err = new Error('کد وارد شده نامعتبر یا ظرفیت استفاده از آن تکمیل شده است.');
+          err.status = 403;
+          throw err;
+        }
+        inviteCode = codeRes.rows[0].code;
       }
 
       const nextVip = isUserVip(req.user)
@@ -588,7 +766,13 @@ app.post('/api/auth/unlock-admin', authLimiter, requireAuth, async (req, res) =>
         `UPDATE users SET role = 'admin', vip_until = $1 WHERE id = $2 RETURNING *`,
         [nextVip, req.user.id]
       );
-      return rows[0];
+      return { updatedUser: rows[0], usedMasterCode: isMaster, usedInviteCode: inviteCode };
+    });
+
+    auditLog('admin_promoted_unlock', req, {
+      targetUserId: updatedUser.id,
+      viaMaster: usedMasterCode,
+      inviteCode: usedInviteCode
     });
 
     res.json({
@@ -597,12 +781,12 @@ app.post('/api/auth/unlock-admin', authLimiter, requireAuth, async (req, res) =>
       message: 'کد تایید شد! پنل فرماندهی و مدیریت برای حساب شما باز شد.'
     });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در تایید کد.' });
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'خطا در تایید کد.' });
   }
 });
 
 // ================= Lightweight Bootstrap (Scales to 5,000+ Questions) =================
-app.get('/api/bootstrap', optionalAuth, async (req, res) => {
+app.get('/api/bootstrap', publicReadLimiter, optionalAuth, async (req, res) => {
   try {
     const vip = isUserVip(req.user);
     if (req.user) await updateStreakIfNeeded(req.user);
@@ -764,13 +948,13 @@ app.get('/api/lessons/:id', optionalAuth, async (req, res) => {
 });
 
 // ================= Paginated Question Bank Browser =================
-app.get('/api/questions', optionalAuth, async (req, res) => {
+app.get('/api/questions', publicReadLimiter, optionalAuth, async (req, res) => {
   try {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(50, Math.max(5, parseInt(req.query.limit, 10) || 20));
     const offset = (page - 1) * limit;
     const subjectId = req.query.subjectId && req.query.subjectId !== 'all' ? String(req.query.subjectId) : null;
-    const search = String(req.query.search || '').trim();
+    const search = String(req.query.search || '').trim().slice(0, 120);
     const cycle54 = req.query.cycle54 === 'true';
     const difficulty = ['easy', 'medium', 'hard'].includes(req.query.difficulty) ? req.query.difficulty : null;
     const statusFilter = String(req.query.statusFilter || 'all');
@@ -793,8 +977,9 @@ app.get('/api/questions', optionalAuth, async (req, res) => {
       params.push(difficulty);
     }
     if (search) {
-      conditions.push(`(q.stem ILIKE $${pIdx} OR q.subtopic ILIKE $${pIdx} OR q.reference ILIKE $${pIdx} OR q.year ILIKE $${pIdx})`);
-      params.push(`%${search}%`);
+      const escapedSearch = escapeLike(search, 120);
+      conditions.push(`(q.stem ILIKE $${pIdx} ESCAPE '\\' OR q.subtopic ILIKE $${pIdx} ESCAPE '\\' OR q.reference ILIKE $${pIdx} ESCAPE '\\' OR q.year ILIKE $${pIdx} ESCAPE '\\')`);
+      params.push(`%${escapedSearch}%`);
       pIdx++;
     }
     if (userId) {
@@ -860,7 +1045,7 @@ app.get('/api/questions', optionalAuth, async (req, res) => {
 });
 
 // ================= Server-Side Quiz Session Generator =================
-app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
+app.post('/api/quiz/generate', quizGenLimiter, optionalAuth, async (req, res) => {
   try {
     const mode = req.body.mode === 'exam' ? 'exam' : 'study';
     const source = String(req.body.source || 'smart');
@@ -1176,10 +1361,10 @@ app.post('/api/quiz/generate', optionalAuth, async (req, res) => {
 app.post('/api/quiz/answer', optionalAuth, async (req, res) => {
   try {
     const questionId = String(req.body.questionId || '');
-    const selectedIndex = Number(req.body.selectedIndex);
+    const selectedIndex = parseStrictChoiceIndex(req.body.selectedIndex);
     const timeSpentSec = Math.min(3600, Math.max(1, Number(req.body.timeSpentSec) || 15));
 
-    if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex > 3) {
+    if (selectedIndex === null) {
       return res.status(400).json({ error: 'گزینه انتخابی نامعتبر است.' });
     }
 
@@ -1197,8 +1382,10 @@ app.post('/api/quiz/answer', optionalAuth, async (req, res) => {
 
     if (req.user) {
       const txRes = await withTransaction(async (client) => {
+        // Serialize concurrent answer submissions for the same user to avoid double XP / lost FSRS reps
+        await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.user.id]);
         const prevRes = await client.query(
-          'SELECT * FROM user_question_progress WHERE user_id = $1 AND question_id = $2',
+          'SELECT * FROM user_question_progress WHERE user_id = $1 AND question_id = $2 FOR UPDATE',
           [req.user.id, q.id]
         );
         const prev = prevRes.rows[0];
@@ -1338,9 +1525,10 @@ app.post('/api/quiz/rate', requireAuth, async (req, res) => {
 // ================= Exam Mode: Atomic Bulk Submission =================
 app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
   try {
-    const questionIds = Array.isArray(req.body.questionIds) ? req.body.questionIds.slice(0, 200) : [];
-    const answers = req.body.answers && typeof req.body.answers === 'object' ? req.body.answers : {};
-    const elapsedSec = Math.max(1, Number(req.body.elapsedSec) || 60);
+    const rawQuestionIds = Array.isArray(req.body.questionIds) ? req.body.questionIds : [];
+    const questionIds = Array.from(new Set(rawQuestionIds.map(x => String(x || '').trim()).filter(Boolean))).slice(0, 200);
+    const answers = req.body.answers && typeof req.body.answers === 'object' && !Array.isArray(req.body.answers) ? req.body.answers : {};
+    const elapsedSec = Math.min(86400, Math.max(1, Number(req.body.elapsedSec) || 60));
 
     if (questionIds.length === 0) {
       return res.status(400).json({ error: 'لیست سوالات آزمون خالی است.' });
@@ -1363,9 +1551,9 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
     for (const qId of questionIds) {
       const q = qMap.get(qId);
       if (!q) continue;
-      const rawSel = answers[qId];
-      const hasSel = rawSel !== undefined && rawSel !== null && Number.isInteger(Number(rawSel)) && Number(rawSel) >= 0 && Number(rawSel) <= 3;
-      const sel = hasSel ? Number(rawSel) : null;
+      const rawSel = Object.hasOwn(answers, qId) ? answers[qId] : undefined;
+      const sel = parseStrictChoiceIndex(rawSel);
+      const hasSel = sel !== null;
       const isCorrect = hasSel ? sel === Number(q.correct_index) : null;
 
       if (!hasSel) {
@@ -1378,7 +1566,13 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
       }
 
       if (hasSel) {
-        toSave.push({ qId: q.id, subjectId: q.subject_id, sel, isCorrect });
+        toSave.push({
+          qId: q.id,
+          subjectId: q.subject_id,
+          sel,
+          isCorrect,
+          conceptIds: Array.isArray(q.concept_ids) ? q.concept_ids : []
+        });
       }
 
       const locked = Boolean(q.is_vip && !vip);
@@ -1406,11 +1600,14 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
     let updatedUser = null;
 
     if (req.user && (toSave.length > 0 || blankItems.length > 0)) {
+      const syllabusIdx = getServerSyllabusIndex();
       await withTransaction(async (client) => {
+        // Serialize concurrent submissions for the same user to avoid double XP / lost FSRS reps
+        await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.user.id]);
         const allIds = [...toSave.map(x => x.qId), ...blankItems.map(x => x.qId)];
         const prevRes = await client.query(
           `SELECT question_id, fsrs_box, fsrs_reps, fsrs_lapses, xp_awarded
-           FROM user_question_progress WHERE user_id = $1 AND question_id = ANY($2::text[])`,
+           FROM user_question_progress WHERE user_id = $1 AND question_id = ANY($2::text[]) FOR UPDATE`,
           [req.user.id, allIds]
         );
         const prevMap = new Map(prevRes.rows.map(r => [r.question_id, r]));
@@ -1448,6 +1645,19 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
             blank: 0,
             studySeconds: Math.min(240, avgSec)
           });
+
+          for (const cid of item.conceptIds) {
+            if (!syllabusIdx.conceptMap.has(cid)) continue;
+            await client.query(`
+              INSERT INTO user_concept_progress (user_id, concept_id, attempts, correct_count, mastery_pct, last_practiced_at)
+              VALUES ($1, $2, 1, $3, $4, NOW())
+              ON CONFLICT (user_id, concept_id) DO UPDATE SET
+                attempts = user_concept_progress.attempts + 1,
+                correct_count = user_concept_progress.correct_count + $3,
+                mastery_pct = LEAST(100, ROUND(((user_concept_progress.correct_count + $3)::numeric / (user_concept_progress.attempts + 1)) * 100)::smallint),
+                last_practiced_at = NOW()
+            `, [req.user.id, cid, item.isCorrect ? 1 : 0, item.isCorrect ? 100 : 0]);
+          }
         }
 
         // ثبت سوالات سفید/نزده در باکس مرور هوشمند
@@ -1458,6 +1668,9 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
             VALUES ($1, $2, TRUE, NOW(), NOW() + INTERVAL '12 hours')
             ON CONFLICT (user_id, question_id) DO UPDATE SET
               is_blank = TRUE,
+              answered_at = NULL,
+              is_correct = NULL,
+              selected_index = NULL,
               last_reviewed_at = NOW(),
               next_review_at = COALESCE(user_question_progress.next_review_at, NOW() + INTERVAL '12 hours')
           `, [req.user.id, bItem.qId]);
@@ -1510,7 +1723,7 @@ app.post('/api/progress/toggle', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'نوع عملیات نامعتبر است.' });
     }
 
-    const qCheck = await query('SELECT id FROM questions WHERE id = $1', [questionId]);
+    const qCheck = await query(`SELECT id FROM questions WHERE id = $1 AND status = 'published'`, [questionId]);
     if (qCheck.rows.length === 0) return res.status(404).json({ error: 'سوال یافت نشد.' });
 
     const col = type === 'bookmarks' ? 'is_bookmarked' : 'is_doubtful';
@@ -1536,27 +1749,31 @@ app.post('/api/progress/toggle', requireAuth, async (req, res) => {
 app.post('/api/progress/highlight', requireAuth, async (req, res) => {
   try {
     const lessonId = String(req.body.lessonId || '');
-    const pearlIndex = Number(req.body.pearlIndex);
-    if (!Number.isInteger(pearlIndex) || pearlIndex < 0 || pearlIndex > 200) {
+    const pearlIndex = parseStrictInt(req.body.pearlIndex, 0, 200);
+    if (pearlIndex === null) {
       return res.status(400).json({ error: 'شماره نکته نامعتبر است.' });
     }
     const lCheck = await query('SELECT id FROM lessons WHERE id = $1', [lessonId]);
     if (lCheck.rows.length === 0) return res.status(404).json({ error: 'درسنامه یافت نشد.' });
 
-    const cur = await query(
-      'SELECT highlights FROM user_lesson_highlights WHERE user_id = $1 AND lesson_id = $2',
-      [req.user.id, lessonId]
-    );
-    const list = Array.isArray(cur.rows[0]?.highlights) ? [...cur.rows[0].highlights] : [];
-    const idx = list.indexOf(pearlIndex);
-    if (idx >= 0) list.splice(idx, 1);
-    else list.push(pearlIndex);
+    const list = await withTransaction(async (client) => {
+      await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.user.id]);
+      const cur = await client.query(
+        'SELECT highlights FROM user_lesson_highlights WHERE user_id = $1 AND lesson_id = $2 FOR UPDATE',
+        [req.user.id, lessonId]
+      );
+      const next = Array.isArray(cur.rows[0]?.highlights) ? [...cur.rows[0].highlights] : [];
+      const idx = next.indexOf(pearlIndex);
+      if (idx >= 0) next.splice(idx, 1);
+      else next.push(pearlIndex);
 
-    await query(`
-      INSERT INTO user_lesson_highlights (user_id, lesson_id, highlights)
-      VALUES ($1, $2, $3::jsonb)
-      ON CONFLICT (user_id, lesson_id) DO UPDATE SET highlights = EXCLUDED.highlights
-    `, [req.user.id, lessonId, JSON.stringify(list)]);
+      await client.query(`
+        INSERT INTO user_lesson_highlights (user_id, lesson_id, highlights)
+        VALUES ($1, $2, $3::jsonb)
+        ON CONFLICT (user_id, lesson_id) DO UPDATE SET highlights = EXCLUDED.highlights
+      `, [req.user.id, lessonId, JSON.stringify(next)]);
+      return next;
+    });
 
     res.json({ highlights: list });
   } catch {
@@ -1567,32 +1784,40 @@ app.post('/api/progress/highlight', requireAuth, async (req, res) => {
 app.post('/api/progress/merge', requireAuth, async (req, res) => {
   try {
     const guest = req.body.guestProgress;
-    if (!guest || typeof guest !== 'object') return res.json({ merged: 0 });
+    if (!guest || typeof guest !== 'object' || Array.isArray(guest)) return res.json({ merged: 0 });
 
-    const answers = guest.answers && typeof guest.answers === 'object' ? Object.entries(guest.answers).slice(0, 200) : [];
+    const answers = guest.answers && typeof guest.answers === 'object' && !Array.isArray(guest.answers)
+      ? Object.entries(guest.answers).slice(0, 200)
+      : [];
     const bookmarks = Array.isArray(guest.bookmarks) ? guest.bookmarks.slice(0, 200) : [];
     const doubtful = Array.isArray(guest.doubtful) ? guest.doubtful.slice(0, 200) : [];
-    const highlights = guest.highlights && typeof guest.highlights === 'object' ? Object.entries(guest.highlights).slice(0, 100) : [];
+    const highlights = guest.highlights && typeof guest.highlights === 'object' && !Array.isArray(guest.highlights)
+      ? Object.entries(guest.highlights).slice(0, 100)
+      : [];
 
     let mergedCount = 0;
 
     await withTransaction(async (client) => {
       const qIds = Array.from(new Set([...answers.map(([id]) => id), ...bookmarks, ...doubtful]));
       if (qIds.length > 0) {
-        const validQ = await client.query('SELECT id, correct_index FROM questions WHERE id = ANY($1::text[])', [qIds]);
+        const validQ = await client.query(
+          `SELECT id, correct_index FROM questions WHERE id = ANY($1::text[]) AND status = 'published'`,
+          [qIds]
+        );
         const validMap = new Map(validQ.rows.map(r => [r.id, Number(r.correct_index)]));
 
         for (const [qId, ans] of answers) {
-          if (!validMap.has(qId) || !ans) continue;
-          const sel = Number(ans.selectedIndex);
-          if (!Number.isInteger(sel) || sel < 0 || sel > 3) continue;
+          if (!validMap.has(qId) || !ans || typeof ans !== 'object') continue;
+          const sel = parseStrictChoiceIndex(ans.selectedIndex);
+          if (sel === null) continue;
           const isCorr = sel === validMap.get(qId);
-          await client.query(`
+          const ins = await client.query(`
             INSERT INTO user_question_progress (user_id, question_id, selected_index, is_correct, answered_at, fsrs_box, fsrs_reps, next_review_at, xp_awarded)
             VALUES ($1,$2,$3,$4,NOW(),$5,1,$6,TRUE)
             ON CONFLICT (user_id, question_id) DO NOTHING
+            RETURNING question_id
           `, [req.user.id, qId, sel, isCorr, isCorr ? 2 : 1, new Date(Date.now() + (isCorr ? 3 : 0.5) * 86400000).toISOString()]);
-          mergedCount++;
+          if (ins.rows.length > 0) mergedCount++;
         }
 
         for (const qId of bookmarks) {
@@ -1670,17 +1895,12 @@ function formatStudyCapsuleRow(row) {
 }
 
 // ۱. کاتالوگ مدومایند، کپسول میکرومبحثی، برنامه ۲۱/۱۶ مرحله آزمون و فهرست زیرمباحث برای آزمون‌ساز هوشمند
-app.get('/api/features/catalog', optionalAuth, async (req, res) => {
+app.get('/api/features/catalog', publicReadLimiter, optionalAuth, async (req, res) => {
   try {
     const vip = isUserVip(req.user);
-    const [subtopicRes, attemptsRes, dbCapsulesRes] = await Promise.all([
-      query(`
-        SELECT subject_id, subtopic, COUNT(*)::int AS count
-        FROM questions
-        WHERE status = 'published'
-        GROUP BY subject_id, subtopic
-        ORDER BY subject_id ASC, count DESC
-      `),
+    let baseCatalog = getCachedValue('features_catalog_base');
+
+    const [attemptsRes] = await Promise.all([
       req.user
         ? query(`
             SELECT track, stage_number, MAX(score600)::int AS best_score600, MAX(pct)::int AS best_pct, COUNT(*)::int AS attempts, MAX(completed_at) AS last_at
@@ -1689,7 +1909,36 @@ app.get('/api/features/catalog', optionalAuth, async (req, res) => {
             GROUP BY track, stage_number
           `, [req.user.id])
         : Promise.resolve({ rows: [] }),
-      query(`SELECT * FROM study_capsules ORDER BY updated_at DESC, created_at DESC`)
+      baseCatalog
+        ? Promise.resolve()
+        : (async () => {
+            const [subtopicRes, dbCapsulesRes] = await Promise.all([
+              query(`
+                SELECT subject_id, subtopic, COUNT(*)::int AS count
+                FROM questions
+                WHERE status = 'published'
+                GROUP BY subject_id, subtopic
+                ORDER BY subject_id ASC, count DESC
+              `),
+              query(`SELECT * FROM study_capsules ORDER BY updated_at DESC, created_at DESC`)
+            ]);
+            const dbCapsules = dbCapsulesRes.rows.map(formatStudyCapsuleRow);
+            const seenCapKeys = new Set(dbCapsules.flatMap(c => [c.id, c.conceptId].filter(Boolean)));
+            const mergedCapsules = [
+              ...dbCapsules,
+              ...CAPSULES.filter(c => !seenCapKeys.has(c.id))
+            ];
+            baseCatalog = {
+              mindmaps: MINDMAPS,
+              capsules: mergedCapsules,
+              subtopics: subtopicRes.rows.map(r => ({
+                subjectId: r.subject_id,
+                subtopic: r.subtopic,
+                count: r.count
+              }))
+            };
+            setCachedValue('features_catalog_base', baseCatalog);
+          })()
     ]);
 
     const attMap = new Map(attemptsRes.rows.map(r => [`${r.track}:${r.stage_number}`, r]));
@@ -1706,25 +1955,14 @@ app.get('/api/features/catalog', optionalAuth, async (req, res) => {
       };
     });
 
-    const dbCapsules = dbCapsulesRes.rows.map(formatStudyCapsuleRow);
-    const seenCapKeys = new Set(dbCapsules.flatMap(c => [c.id, c.conceptId].filter(Boolean)));
-    const mergedCapsules = [
-      ...dbCapsules,
-      ...CAPSULES.filter(c => !seenCapKeys.has(c.id))
-    ];
-
     res.json({
-      mindmaps: MINDMAPS,
-      capsules: mergedCapsules,
+      mindmaps: baseCatalog.mindmaps,
+      capsules: baseCatalog.capsules,
       examStages: {
         residency: decorateStages(RESIDENCY_STAGE_BLUEPRINTS, 'residency'),
         preintern: decorateStages(PREINTERN_STAGE_BLUEPRINTS, 'preintern')
       },
-      subtopics: subtopicRes.rows.map(r => ({
-        subjectId: r.subject_id,
-        subtopic: r.subtopic,
-        count: r.count
-      }))
+      subtopics: baseCatalog.subtopics
     });
   } catch (err) {
     console.error('Features catalog error:', err);
@@ -1733,7 +1971,7 @@ app.get('/api/features/catalog', optionalAuth, async (req, res) => {
 });
 
 // ۲. نمونه تصادفی رایگان پاسخنامه تشریحی (پاسخ تشریحی اما متفاوت!)
-app.get('/api/quiz/random-sample', optionalAuth, async (req, res) => {
+app.get('/api/quiz/random-sample', publicReadLimiter, optionalAuth, async (req, res) => {
   try {
     const userId = req.user?.id || '__guest__';
     const r = await query(`
@@ -1759,7 +1997,7 @@ app.post('/api/progress/note', requireAuth, async (req, res) => {
   try {
     const questionId = String(req.body.questionId || '').trim();
     const note = String(req.body.note || '').trim().slice(0, 1500);
-    const qCheck = await query('SELECT id FROM questions WHERE id = $1', [questionId]);
+    const qCheck = await query(`SELECT id FROM questions WHERE id = $1 AND status = 'published'`, [questionId]);
     if (qCheck.rows.length === 0) return res.status(404).json({ error: 'سوال یافت نشد.' });
 
     await query(`
@@ -1778,25 +2016,29 @@ app.post('/api/progress/note', requireAuth, async (req, res) => {
 app.post('/api/progress/explanation-highlight', requireAuth, async (req, res) => {
   try {
     const questionId = String(req.body.questionId || '').trim();
-    const segmentIndex = Number(req.body.segmentIndex);
+    const segmentIndex = parseStrictInt(req.body.segmentIndex, 0, 200);
     const color = String(req.body.color || 'amber').trim();
-    if (!Number.isInteger(segmentIndex) || segmentIndex < 0 || segmentIndex > 200) {
+    if (segmentIndex === null) {
       return res.status(400).json({ error: 'شماره بخش پاسخنامه نامعتبر است.' });
     }
-    const qCheck = await query('SELECT id FROM questions WHERE id = $1', [questionId]);
+    const qCheck = await query(`SELECT id FROM questions WHERE id = $1 AND status = 'published'`, [questionId]);
     if (qCheck.rows.length === 0) return res.status(404).json({ error: 'سوال یافت نشد.' });
 
-    const cur = await query(
-      'SELECT explanation_highlights FROM user_question_progress WHERE user_id = $1 AND question_id = $2',
-      [req.user.id, questionId]
-    );
-    const nextList = toggleExplanationHighlight(cur.rows[0]?.explanation_highlights, segmentIndex, color);
+    const nextList = await withTransaction(async (client) => {
+      await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.user.id]);
+      const cur = await client.query(
+        'SELECT explanation_highlights FROM user_question_progress WHERE user_id = $1 AND question_id = $2 FOR UPDATE',
+        [req.user.id, questionId]
+      );
+      const updated = toggleExplanationHighlight(cur.rows[0]?.explanation_highlights, segmentIndex, color);
 
-    await query(`
-      INSERT INTO user_question_progress (user_id, question_id, explanation_highlights)
-      VALUES ($1, $2, $3::jsonb)
-      ON CONFLICT (user_id, question_id) DO UPDATE SET explanation_highlights = EXCLUDED.explanation_highlights
-    `, [req.user.id, questionId, JSON.stringify(nextList)]);
+      await client.query(`
+        INSERT INTO user_question_progress (user_id, question_id, explanation_highlights)
+        VALUES ($1, $2, $3::jsonb)
+        ON CONFLICT (user_id, question_id) DO UPDATE SET explanation_highlights = EXCLUDED.explanation_highlights
+      `, [req.user.id, questionId, JSON.stringify(updated)]);
+      return updated;
+    });
 
     res.json({ questionId, highlights: nextList });
   } catch {
@@ -1819,7 +2061,7 @@ app.post('/api/activity/study-time', requireAuth, async (req, res) => {
 });
 
 // ۶. باکس‌های مرور هوشمند (اشتباه، سفید/نزده، دشوار پاسخ‌داده‌شده، FSRS و شک‌دار)
-app.get('/api/review/boxes', optionalAuth, async (req, res) => {
+app.get('/api/review/boxes', publicReadLimiter, optionalAuth, async (req, res) => {
   try {
     if (!req.user) {
       return res.json({
@@ -1827,14 +2069,18 @@ app.get('/api/review/boxes', optionalAuth, async (req, res) => {
         boxes: { wrong: [], blank: [], hard: [], fsrs: [] }
       });
     }
+    const boxLimit = Math.min(200, Math.max(10, parseInt(req.query.limit, 10) || 100));
+    const maxScan = 1000;
     const { rows } = await query(`
-      SELECT q.id, q.subject_id, q.subtopic, q.difficulty, q.stem, q.year,
-             p.is_correct, p.is_blank, p.is_doubtful, p.is_bookmarked, p.fsrs_box, p.next_review_at, p.answered_at, p.personal_note
+      SELECT q.id, q.subject_id, q.subtopic, q.difficulty, LEFT(q.stem, 130) AS stem, q.year,
+             p.is_correct, p.is_blank, p.is_doubtful, p.is_bookmarked, p.fsrs_box, p.next_review_at, p.answered_at,
+             (COALESCE(LENGTH(TRIM(p.personal_note)), 0) > 0) AS has_note
       FROM user_question_progress p
       JOIN questions q ON q.id = p.question_id
       WHERE p.user_id = $1 AND q.status = 'published'
       ORDER BY p.last_reviewed_at DESC NULLS LAST, p.answered_at DESC NULLS LAST
-    `, [req.user.id]);
+      LIMIT $2
+    `, [req.user.id, maxScan]);
 
     const now = Date.now();
     const mapPreview = r => ({
@@ -1844,17 +2090,17 @@ app.get('/api/review/boxes', optionalAuth, async (req, res) => {
       difficulty: r.difficulty,
       year: r.year,
       stemPreview: r.stem.length > 120 ? r.stem.slice(0, 120) + '...' : r.stem,
-      hasNote: Boolean(r.personal_note && r.personal_note.trim())
+      hasNote: Boolean(r.has_note)
     });
 
-    const wrong = rows.filter(r => r.is_correct === false).map(mapPreview);
-    const blank = rows.filter(r => r.is_blank === true).map(mapPreview);
-    const hard = rows.filter(r => r.answered_at !== null && r.difficulty === 'hard').map(mapPreview);
+    const wrong = rows.filter(r => r.is_correct === false).slice(0, boxLimit).map(mapPreview);
+    const blank = rows.filter(r => r.is_blank === true).slice(0, boxLimit).map(mapPreview);
+    const hard = rows.filter(r => r.answered_at !== null && r.difficulty === 'hard').slice(0, boxLimit).map(mapPreview);
     const fsrs = rows.filter(r =>
       r.is_doubtful === true ||
       (r.next_review_at && new Date(r.next_review_at).getTime() <= now) ||
       (r.answered_at !== null && Number(r.fsrs_box) <= 1)
-    ).map(mapPreview);
+    ).slice(0, boxLimit).map(mapPreview);
 
     res.json({
       authenticated: true,
@@ -1867,24 +2113,28 @@ app.get('/api/review/boxes', optionalAuth, async (req, res) => {
 });
 
 // ۷. صفحه بوکمارک‌ها و یادداشت‌های من با تفکیک مبحثی هوشمند
-app.get('/api/bookmarks', optionalAuth, async (req, res) => {
+app.get('/api/bookmarks', publicReadLimiter, optionalAuth, async (req, res) => {
   try {
     if (!req.user) {
       return res.json({ authenticated: false, items: [] });
     }
     const filter = req.query.filter === 'notes' ? 'notes' : 'bookmarks';
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(300, Math.max(10, parseInt(req.query.limit, 10) || 200));
+    const offset = (page - 1) * limit;
     const whereClause = filter === 'notes'
       ? `p.user_id = $1 AND q.status = 'published' AND COALESCE(LENGTH(TRIM(p.personal_note)), 0) > 0`
       : `p.user_id = $1 AND q.status = 'published' AND p.is_bookmarked = TRUE`;
 
     const { rows } = await query(`
-      SELECT q.id, q.subject_id, q.subtopic, q.year, q.difficulty, q.stem, q.reference, q.is_vip,
+      SELECT q.id, q.subject_id, q.subtopic, q.year, q.difficulty, LEFT(q.stem, 150) AS stem, q.reference, q.is_vip,
              p.is_correct, p.answered_at, p.is_bookmarked, p.is_doubtful, p.personal_note, p.explanation_highlights
       FROM user_question_progress p
       JOIN questions q ON q.id = p.question_id
       WHERE ${whereClause}
       ORDER BY q.subject_id ASC, q.subtopic ASC, p.answered_at DESC NULLS LAST
-    `, [req.user.id]);
+      LIMIT $2 OFFSET $3
+    `, [req.user.id, limit, offset]);
 
     res.json({
       authenticated: true,
@@ -2012,8 +2262,64 @@ async function loadAiConfig() {
   }
 }
 
+function checkAiUserAccess(user, runtime, featureLabel = 'سرویس هوش مصنوعی') {
+  if (user?.role === 'admin') return { allowed: true };
+  const vip = isUserVip(user);
+  if (runtime.userAccess === 'admin_only') {
+    return {
+      allowed: false,
+      status: 403,
+      error: `${featureLabel} در حال حاضر فقط برای مدیران سیستم فعال است.`
+    };
+  }
+  if (runtime.userAccess === 'vip' && !vip) {
+    return {
+      allowed: false,
+      status: 403,
+      vipRequired: true,
+      error: `${featureLabel} ویژه مشترکین VIP است.`
+    };
+  }
+  return { allowed: true };
+}
+
+async function reserveAiQuota(userId, limit, usageDate = getTehranDateString()) {
+  const safeLimit = Math.max(1, Number(limit) || 1);
+  const { rows } = await query(
+    `INSERT INTO user_ai_usage (user_id, usage_date, generations_count, updated_at)
+     VALUES ($1, $2, 1, NOW())
+     ON CONFLICT (user_id, usage_date)
+     DO UPDATE SET
+       generations_count = user_ai_usage.generations_count + 1,
+       updated_at = NOW()
+     WHERE user_ai_usage.generations_count < $3
+     RETURNING generations_count`,
+    [userId, usageDate, safeLimit]
+  );
+  if (rows.length === 0) {
+    return { reserved: false, usageDate };
+  }
+  return { reserved: true, usedCount: rows[0].generations_count, usageDate };
+}
+
+async function releaseAiQuota(userId, usageDate) {
+  if (!userId || !usageDate) return;
+  try {
+    await query(
+      `UPDATE user_ai_usage
+       SET generations_count = GREATEST(generations_count - 1, 0), updated_at = NOW()
+       WHERE user_id = $1 AND usage_date = $2`,
+      [userId, usageDate]
+    );
+  } catch (err) {
+    console.warn('Failed to release AI quota slot:', err.message);
+  }
+}
+
 // ================= AI Clinical Tutor (Auth + VIP Protected + @google/genai / Admin Manual API) =================
 app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
+  let quotaReserved = false;
+  let quotaDate = null;
   try {
     const { questionId, lessonId } = req.body;
     const prompt = String(req.body.prompt || '').trim();
@@ -2021,12 +2327,20 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'سوال بالینی خود را بین ۲ تا ۱۰۰۰ کاراکتر وارد کنید.' });
     }
 
+    const aiConfig = await loadAiConfig();
+    const runtime = getAiRuntimeStatus(aiConfig);
+    const isAdmin = req.user.role === 'admin';
+    const access = checkAiUserAccess(req.user, runtime, 'استاد هوشمند');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: access.vipRequired });
+    }
+
     const vip = isUserVip(req.user);
     let question = null;
     let lesson = null;
 
     if (questionId) {
-      const r = await query('SELECT * FROM questions WHERE id = $1', [String(questionId)]);
+      const r = await query(`SELECT * FROM questions WHERE id = $1 AND status = 'published'`, [String(questionId)]);
       question = r.rows[0] || null;
       if (question && question.is_vip && !vip) {
         return res.status(403).json({ error: 'استاد هوشمند برای سوالات VIP فقط برای مشترکین ویژه فعال است.', vipRequired: true });
@@ -2040,13 +2354,23 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
       }
     }
 
+    if (!isAdmin) {
+      const slot = await reserveAiQuota(req.user.id, runtime.dailyUserQuota);
+      if (!slot.reserved) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت استفاده از هوش مصنوعی) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+      quotaReserved = true;
+      quotaDate = slot.usageDate;
+    }
+
     const contextText = question
       ? `سوال دستیاری: ${question.stem}\nگزینه‌ها: ${(question.options || []).join(' | ')}\nپاسخ صحیح: ${(question.options || [])[question.correct_index]}\nمنبع: ${question.reference}\nتوضیح: ${question.explanation}`
       : lesson
         ? `درسنامه: ${lesson.title}\nمنبع: ${lesson.reference}\nاولین اقدام: ${lesson.first_step || ''}\nدرمان: ${lesson.best_treatment || ''}\nتله طراح: ${lesson.trap || ''}\nنکات: ${(lesson.pearls || []).join(' - ')}`
         : 'آزمون دستیاری پزشکی ایران دوره ۵۴';
 
-    const aiConfig = await loadAiConfig();
     const { text, engineInfo } = await generateTextWithAi({
       config: aiConfig,
       systemInstruction: 'تو استاد برتر آزمون دستیاری پزشکی ایران (دوره ۵۴ - رفرنس‌های هریسون ۲۲، لارنس ۷، امینوف ۱۱، نلسون ۹، بکمن ۹) هستی. کوتاه، دقیق، بالینی و به فارسی روان پاسخ بده.',
@@ -2055,12 +2379,15 @@ app.post('/api/ai/tutor', aiLimiter, requireAuth, async (req, res) => {
     });
     res.json({ reply: text, source: engineInfo.mode === 'manual' ? 'manual-api' : 'gemini', model: engineInfo.model });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در پردازش سوال بالینی.' });
+    if (quotaReserved) await releaseAiQuota(req.user.id, quotaDate);
+    res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'خطا در پردازش سوال بالینی.' });
   }
 });
 
 // ================= Smart Acronym & Mnemonic Generator (سرواژه‌ساز هوشمند) =================
-app.post('/api/mnemonic', mnemonicLimiter, optionalAuth, async (req, res) => {
+app.post('/api/mnemonic', mnemonicLimiter, requireAuth, async (req, res) => {
+  let quotaReserved = false;
+  let quotaDate = null;
   try {
     const items = req.body.items ?? req.body.text ?? '';
     const language = req.body.language === 'en' ? 'en' : 'fa';
@@ -2074,6 +2401,24 @@ app.post('/api/mnemonic', mnemonicLimiter, optionalAuth, async (req, res) => {
       : [];
 
     const aiConfig = await loadAiConfig();
+    const runtime = getAiRuntimeStatus(aiConfig);
+    const isAdmin = req.user.role === 'admin';
+    const access = checkAiUserAccess(req.user, runtime, 'سرواژه‌ساز هوشمند');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: access.vipRequired });
+    }
+
+    if (!isAdmin) {
+      const slot = await reserveAiQuota(req.user.id, runtime.dailyUserQuota);
+      if (!slot.reserved) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت استفاده از هوش مصنوعی) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+      quotaReserved = true;
+      quotaDate = slot.usageDate;
+    }
+
     const result = await generateMnemonics({
       config: aiConfig,
       items,
@@ -2094,13 +2439,16 @@ app.post('/api/mnemonic', mnemonicLimiter, optionalAuth, async (req, res) => {
       model: result.engineInfo?.model || 'gemini'
     });
   } catch (err) {
+    if (quotaReserved) await releaseAiQuota(req.user.id, quotaDate);
     res.status(err.status || 500).json({
-      error: err.message || 'خطا در تولید سرواژه هوشمند. لطفاً دوباره تلاش کنید.'
+      error: err.status && err.status < 500 ? err.message : 'خطا در تولید سرواژه هوشمند. لطفاً دوباره تلاش کنید.'
     });
   }
 });
 
-app.post('/api/mnemonic/parse-speech', mnemonicLimiter, optionalAuth, async (req, res) => {
+app.post('/api/mnemonic/parse-speech', mnemonicLimiter, requireAuth, async (req, res) => {
+  let quotaReserved = false;
+  let quotaDate = null;
   try {
     const transcript = String(req.body.transcript || '').trim();
     const language = req.body.language === 'en' ? 'en' : 'fa';
@@ -2109,6 +2457,24 @@ app.post('/api/mnemonic/parse-speech', mnemonicLimiter, optionalAuth, async (req
     }
 
     const aiConfig = await loadAiConfig();
+    const runtime = getAiRuntimeStatus(aiConfig);
+    const isAdmin = req.user.role === 'admin';
+    const access = checkAiUserAccess(req.user, runtime, 'مرتب‌سازی هوشمند گفتار');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: access.vipRequired });
+    }
+
+    if (!isAdmin) {
+      const slot = await reserveAiQuota(req.user.id, runtime.dailyUserQuota);
+      if (!slot.reserved) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت استفاده از هوش مصنوعی) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+      quotaReserved = true;
+      quotaDate = slot.usageDate;
+    }
+
     const result = await parseSpeechTranscriptToSteps({
       config: aiConfig,
       transcript,
@@ -2122,13 +2488,16 @@ app.post('/api/mnemonic/parse-speech', mnemonicLimiter, optionalAuth, async (req
       source: result.engineInfo?.mode === 'manual' ? 'manual-api' : 'gemini'
     });
   } catch (err) {
+    if (quotaReserved) await releaseAiQuota(req.user.id, quotaDate);
     res.status(err.status || 500).json({
-      error: err.message || 'خطا در مرتب‌سازی هوشمند گفتار.'
+      error: err.status && err.status < 500 ? err.message : 'خطا در مرتب‌سازی هوشمند گفتار.'
     });
   }
 });
 
-app.post('/api/mnemonic/transcribe-audio', mnemonicLimiter, optionalAuth, async (req, res) => {
+app.post('/api/mnemonic/transcribe-audio', audioLimiter, requireAuth, async (req, res) => {
+  let quotaReserved = false;
+  let quotaDate = null;
   try {
     const audioBase64 = String(req.body.audioBase64 || '').trim();
     const mimeType = String(req.body.mimeType || 'audio/webm').trim();
@@ -2139,6 +2508,24 @@ app.post('/api/mnemonic/transcribe-audio', mnemonicLimiter, optionalAuth, async 
     }
 
     const aiConfig = await loadAiConfig();
+    const runtime = getAiRuntimeStatus(aiConfig);
+    const isAdmin = req.user.role === 'admin';
+    const access = checkAiUserAccess(req.user, runtime, 'تبدیل صدا به متن هوشمند');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: access.vipRequired });
+    }
+
+    if (!isAdmin) {
+      const slot = await reserveAiQuota(req.user.id, runtime.dailyUserQuota);
+      if (!slot.reserved) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت استفاده از هوش مصنوعی) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+      quotaReserved = true;
+      quotaDate = slot.usageDate;
+    }
+
     const result = await transcribeAudioToSteps({
       config: aiConfig,
       audioBase64,
@@ -2154,8 +2541,9 @@ app.post('/api/mnemonic/transcribe-audio', mnemonicLimiter, optionalAuth, async 
       source: 'gemini-audio'
     });
   } catch (err) {
+    if (quotaReserved) await releaseAiQuota(req.user.id, quotaDate);
     res.status(err.status || 500).json({
-      error: err.message || 'خطا در تبدیل صدا به متن مراحل.'
+      error: err.status && err.status < 500 ? err.message : 'خطا در تبدیل صدا به متن مراحل.'
     });
   }
 });
@@ -2200,33 +2588,17 @@ app.get('/api/ai/status', requireAuth, async (req, res) => {
 });
 
 app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) => {
+  let quotaReserved = false;
+  let quotaDate = null;
   try {
     const aiConfig = await loadAiConfig();
     const runtime = getAiRuntimeStatus(aiConfig);
     const isAdmin = req.user.role === 'admin';
     const vip = isUserVip(req.user);
 
-    if (!isAdmin) {
-      if (runtime.userAccess === 'admin_only') {
-        return res.status(403).json({ error: 'موتور سوال‌سازی هوشمند در حال حاضر فقط برای مدیران سیستم فعال است.' });
-      }
-      if (runtime.userAccess === 'vip' && !vip) {
-        return res.status(403).json({ error: 'استفاده از موتور سوال‌سازی هوشمند ویژه مشترکین VIP است.', vipRequired: true });
-      }
-    }
-
-    const today = getTehranDateString();
-    if (!isAdmin) {
-      const usageRes = await query(
-        'SELECT generations_count FROM user_ai_usage WHERE user_id = $1 AND usage_date = $2',
-        [req.user.id, today]
-      );
-      const usedToday = usageRes.rows[0]?.generations_count || 0;
-      if (usedToday >= runtime.dailyUserQuota) {
-        return res.status(429).json({
-          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت تولید سوال) به پایان رسیده است. فردا دوباره تلاش کنید.`
-        });
-      }
+    const access = checkAiUserAccess(req.user, runtime, 'موتور سوال‌سازی هوشمند');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: access.vipRequired });
     }
 
     const lessonId = String(req.body.lessonId || '').trim();
@@ -2241,6 +2613,17 @@ app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) 
     }
     if (lesson.is_vip && !vip && !isAdmin) {
       return res.status(403).json({ error: 'این درسنامه ویژه مشترکین VIP است.', vipRequired: true });
+    }
+
+    if (!isAdmin) {
+      const slot = await reserveAiQuota(req.user.id, runtime.dailyUserQuota);
+      if (!slot.reserved) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت تولید سوال) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+      quotaReserved = true;
+      quotaDate = slot.usageDate;
     }
 
     const maxAllowedCount = isAdmin ? 10 : 5;
@@ -2279,15 +2662,6 @@ app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) 
       style
     });
 
-    // Record daily usage after successful generation
-    await query(
-      `INSERT INTO user_ai_usage (user_id, usage_date, generations_count, updated_at)
-       VALUES ($1, $2, 1, NOW())
-       ON CONFLICT (user_id, usage_date)
-       DO UPDATE SET generations_count = user_ai_usage.generations_count + 1, updated_at = NOW()`,
-      [req.user.id, today]
-    );
-
     res.json({
       lesson: {
         id: lesson.id,
@@ -2302,7 +2676,8 @@ app.post('/api/ai/generate-questions', aiLimiter, requireAuth, async (req, res) 
       engineInfo: isAdmin ? result.engineInfo : { mode: 'managed' }
     });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در تولید سوالات هوشمند.' });
+    if (quotaReserved) await releaseAiQuota(req.user.id, quotaDate);
+    res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'خطا در تولید سوالات هوشمند.' });
   }
 });
 
@@ -2324,6 +2699,7 @@ app.post('/api/admin/ai/save-generated', requireAdmin, async (req, res) => {
 
     const savedIds = [];
     let skippedDuplicates = 0;
+    let failedCount = 0;
 
     await withTransaction(async (client) => {
       for (let i = 0; i < analysis.validQuestions.length; i++) {
@@ -2350,16 +2726,19 @@ app.post('/api/admin/ai/save-generated', requireAdmin, async (req, res) => {
           await client.query(`RELEASE SAVEPOINT ${sp}`);
           if (ins.rows.length > 0) savedIds.push(ins.rows[0].id);
           else skippedDuplicates++;
-        } catch {
-          await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+        } catch (rowErr) {
+          await client.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
+          await client.query(`RELEASE SAVEPOINT ${sp}`).catch(() => {});
+          failedCount++;
+          console.error('AI save-generated row error:', rowErr.code || rowErr.message);
         }
       }
 
       if (lessonId && savedIds.length > 0) {
-        const lRes = await client.query('SELECT linked_question_ids FROM lessons WHERE id = $1', [lessonId]);
+        const lRes = await client.query('SELECT linked_question_ids FROM lessons WHERE id = $1 FOR UPDATE', [lessonId]);
         if (lRes.rows.length > 0) {
           const existing = Array.isArray(lRes.rows[0].linked_question_ids) ? lRes.rows[0].linked_question_ids : [];
-          const merged = Array.from(new Set([...existing, ...savedIds]));
+          const merged = Array.from(new Set([...existing, ...savedIds])).slice(0, 40);
           await client.query('UPDATE lessons SET linked_question_ids = $1::jsonb, updated_at = NOW() WHERE id = $2', [JSON.stringify(merged), lessonId]);
         }
       }
@@ -2371,48 +2750,37 @@ app.post('/api/admin/ai/save-generated', requireAdmin, async (req, res) => {
       }
     });
 
+    if (savedIds.length > 0) invalidateCatalogCaches();
+
     res.status(201).json({
       savedCount: savedIds.length,
       skippedDuplicates,
+      failedCount,
       savedIds,
       message: savedIds.length > 0
         ? `${savedIds.length} سوال هوشمند با موفقیت به بانک سوالات اضافه و به درسنامه متصل شد.`
-        : 'تمام سوالات انتخاب‌شده قبلاً در بانک سوالات ثبت شده بودند.'
+        : (failedCount > 0
+            ? `خطا در ذخیره ${failedCount} سوال در پایگاه داده.`
+            : 'تمام سوالات انتخاب‌شده قبلاً در بانک سوالات ثبت شده بودند.')
     });
-  } catch {
+  } catch (err) {
+    console.error('AI save-generated error:', err.message);
     res.status(500).json({ error: 'خطا در ذخیره سوالات هوشمند در بانک تست.' });
   }
 });
 
 // ================= AI Clinical Study Capsule Generator (Cycle 54 — 1406) =================
 app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) => {
+  let quotaReserved = false;
+  let quotaDate = null;
   try {
     const aiConfig = await loadAiConfig();
     const runtime = getAiRuntimeStatus(aiConfig);
     const isAdmin = req.user.role === 'admin';
-    const vip = isUserVip(req.user);
 
-    if (!isAdmin) {
-      if (runtime.userAccess === 'admin_only') {
-        return res.status(403).json({ error: 'تولید هوشمند کپسول درسی در حال حاضر فقط برای مدیران سیستم فعال است.' });
-      }
-      if (runtime.userAccess === 'vip' && !vip) {
-        return res.status(403).json({ error: 'تولید هوشمند کپسول درسی ویژه مشترکین VIP است.', vipRequired: true });
-      }
-    }
-
-    const today = getTehranDateString();
-    if (!isAdmin) {
-      const usageRes = await query(
-        'SELECT generations_count FROM user_ai_usage WHERE user_id = $1 AND usage_date = $2',
-        [req.user.id, today]
-      );
-      const usedToday = usageRes.rows[0]?.generations_count || 0;
-      if (usedToday >= runtime.dailyUserQuota) {
-        return res.status(429).json({
-          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت تولید هوشمند) به پایان رسیده است. فردا دوباره تلاش کنید.`
-        });
-      }
+    const access = checkAiUserAccess(req.user, runtime, 'تولید هوشمند کپسول درسی');
+    if (!access.allowed) {
+      return res.status(access.status).json({ error: access.error, vipRequired: access.vipRequired });
     }
 
     const subjectId = String(req.body.subjectId || '').trim();
@@ -2437,6 +2805,17 @@ app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) =>
     const subjectRow = subjRes.rows[0];
     if (!subjectRow) {
       return res.status(400).json({ error: 'کد درس انتخاب‌شده معتبر نیست.' });
+    }
+
+    if (!isAdmin) {
+      const slot = await reserveAiQuota(req.user.id, runtime.dailyUserQuota);
+      if (!slot.reserved) {
+        return res.status(429).json({
+          error: `سهمیه روزانه شما (${runtime.dailyUserQuota} نوبت تولید هوشمند) به پایان رسیده است. فردا دوباره تلاش کنید.`
+        });
+      }
+      quotaReserved = true;
+      quotaDate = slot.usageDate;
     }
 
     let candidateQuestions = [];
@@ -2464,14 +2843,6 @@ app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) =>
       candidateQuestions
     });
 
-    await query(
-      `INSERT INTO user_ai_usage (user_id, usage_date, generations_count, updated_at)
-       VALUES ($1, $2, 1, NOW())
-       ON CONFLICT (user_id, usage_date)
-       DO UPDATE SET generations_count = user_ai_usage.generations_count + 1, updated_at = NOW()`,
-      [req.user.id, today]
-    );
-
     res.json({
       capsule: result.capsule,
       rawJson: result.rawJson,
@@ -2480,7 +2851,8 @@ app.post('/api/ai/generate-capsule', aiLimiter, requireAuth, async (req, res) =>
       engineInfo: isAdmin ? result.engineInfo : { mode: 'managed' }
     });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در تولید کپسول درسی بالینی.' });
+    if (quotaReserved) await releaseAiQuota(req.user.id, quotaDate);
+    res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'خطا در تولید کپسول درسی بالینی.' });
   }
 });
 
@@ -2602,6 +2974,7 @@ app.post('/api/admin/capsules', requireAdmin, async (req, res) => {
       capsuleTax.review_status
     ]);
 
+    invalidateCatalogCaches();
     const saved = formatStudyCapsuleRow(rows[0]);
     res.status(201).json({
       capsule: saved,
@@ -2621,6 +2994,7 @@ app.delete('/api/admin/capsules/:id', requireAdmin, async (req, res) => {
       [target]
     );
     if (r.rows.length === 0) return res.status(404).json({ error: 'کپسول درسی یافت نشد.' });
+    invalidateCatalogCaches();
     res.json({ message: `کپسول «${r.rows[0].concept_id}» حذف شد.` });
   } catch {
     res.status(500).json({ error: 'خطا در حذف کپسول درسی.' });
@@ -2631,7 +3005,11 @@ app.delete('/api/admin/capsules/:id', requireAdmin, async (req, res) => {
 async function activateUserSubscriptionTx(client, userId, days) {
   const { rows } = await client.query('SELECT * FROM users WHERE id = $1 FOR UPDATE', [userId]);
   const user = rows[0];
-  if (!user) return null;
+  if (!user) {
+    const err = new Error('کاربر یافت نشد.');
+    err.status = 404;
+    throw err;
+  }
   const baseTime = user.vip_until && new Date(user.vip_until).getTime() > Date.now()
     ? new Date(user.vip_until).getTime()
     : Date.now();
@@ -2640,12 +3018,64 @@ async function activateUserSubscriptionTx(client, userId, days) {
   return upd.rows[0];
 }
 
-app.post('/api/payment/coupon', paymentLimiter, async (req, res) => {
+async function validateCouponForUser(exec, rawCode, userId, { lock = false } = {}) {
+  const code = String(rawCode || '').trim().toUpperCase();
+  if (!code) return { ok: false, status: 400, error: 'کد تخفیف را وارد کنید.' };
+  const lockSql = lock ? ' FOR UPDATE' : '';
+  const { rows } = await exec(
+    `SELECT code, percent, label, max_uses, used_count, expires_at, per_user_limit
+     FROM coupons
+     WHERE UPPER(code) = $1 AND active = TRUE${lockSql}`,
+    [code]
+  );
+  const coupon = rows[0];
+  if (!coupon) return { ok: false, status: 404, error: 'کد تخفیف نامعتبر یا منقضی است.' };
+  if (coupon.expires_at && new Date(coupon.expires_at).getTime() <= Date.now()) {
+    return { ok: false, status: 410, error: 'مهلت استفاده از این کد تخفیف به پایان رسیده است.' };
+  }
+  if (coupon.max_uses !== null && coupon.max_uses !== undefined && Number(coupon.used_count || 0) >= Number(coupon.max_uses)) {
+    return { ok: false, status: 409, error: 'ظرفیت استفاده از این کد تخفیف تکمیل شده است.' };
+  }
+  if (userId && coupon.per_user_limit !== null && coupon.per_user_limit !== undefined) {
+    const usedByUser = await exec(
+      `SELECT COUNT(*)::int AS cnt FROM payments WHERE user_id = $1 AND UPPER(coupon_code) = UPPER($2) AND status = 'paid'`,
+      [userId, coupon.code]
+    );
+    if ((usedByUser.rows[0]?.cnt || 0) >= Number(coupon.per_user_limit)) {
+      return { ok: false, status: 409, error: 'شما از این کد تخفیف به حداکثر دفعات مجاز استفاده کرده‌اید.' };
+    }
+  }
+  return { ok: true, coupon };
+}
+
+async function consumeCouponOnPaidTx(client, couponCode) {
+  if (!couponCode) return;
+  const upd = await client.query(
+    `UPDATE coupons
+     SET used_count = used_count + 1
+     WHERE UPPER(code) = UPPER($1)
+       AND active = TRUE
+       AND (expires_at IS NULL OR expires_at > NOW())
+       AND (max_uses IS NULL OR used_count < max_uses)
+     RETURNING code`,
+    [couponCode]
+  );
+  if (upd.rows.length === 0) {
+    // User has already completed payment on gateway; track usage if row still exists and warn
+    await client.query(
+      `UPDATE coupons SET used_count = used_count + 1 WHERE UPPER(code) = UPPER($1)`,
+      [couponCode]
+    ).catch(() => {});
+    console.warn('Coupon consumed past configured cap after paid gateway callback:', couponCode);
+  }
+}
+
+app.post('/api/payment/coupon', paymentLimiter, requireAuth, async (req, res) => {
   try {
-    const code = String(req.body.code || '').trim().toUpperCase();
-    const { rows } = await query('SELECT code, percent, label FROM coupons WHERE UPPER(code) = $1 AND active = TRUE', [code]);
-    if (!rows[0]) return res.status(404).json({ error: 'کد تخفیف نامعتبر یا منقضی است.' });
-    res.json({ coupon: rows[0] });
+    const result = await validateCouponForUser(query, req.body.code, req.user.id);
+    if (!result.ok) return res.status(result.status).json({ error: result.error });
+    const { code, percent, label } = result.coupon;
+    res.json({ coupon: { code, percent, label } });
   } catch {
     res.status(500).json({ error: 'خطا در بررسی کد تخفیف.' });
   }
@@ -2661,23 +3091,44 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
     let discountPercent = 0;
     let appliedCoupon = null;
     if (couponCode) {
-      const cRes = await query(
-        'SELECT code, percent FROM coupons WHERE UPPER(code) = $1 AND active = TRUE',
-        [String(couponCode).trim().toUpperCase()]
-      );
-      if (cRes.rows[0]) {
-        discountPercent = cRes.rows[0].percent;
-        appliedCoupon = cRes.rows[0].code;
+      const cCheck = await validateCouponForUser(query, couponCode, req.user.id);
+      if (!cCheck.ok) {
+        return res.status(cCheck.status).json({ error: cCheck.error });
       }
+      discountPercent = cCheck.coupon.percent;
+      appliedCoupon = cCheck.coupon.code;
     }
 
     const finalAmountToman = Math.max(0, Math.round((plan.price * (100 - discountPercent)) / 100));
-    const orderId = 'ORD-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+    const orderId = 'RP-' + crypto.randomBytes(16).toString('hex').toUpperCase();
 
-    // حالت تخفیف ۱۰۰٪ (رایگان) — فعال‌سازی آنی بدون ارسال مبلغ صفر به درگاه
+    // حالت تخفیف ۱۰۰٪ (رایگان) — فعال‌سازی آنی با مصرف اتمیک کد تخفیف
     if (finalAmountToman === 0) {
-      const refId = 'FREE-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+      const refId = 'FREE-' + crypto.randomBytes(8).toString('hex').toUpperCase();
       const updatedUser = await withTransaction(async (client) => {
+        if (appliedCoupon) {
+          const lockedCheck = await validateCouponForUser(client.query.bind(client), appliedCoupon, req.user.id, { lock: true });
+          if (!lockedCheck.ok) {
+            const err = new Error(lockedCheck.error);
+            err.status = lockedCheck.status;
+            throw err;
+          }
+          const cUpd = await client.query(
+            `UPDATE coupons
+             SET used_count = used_count + 1
+             WHERE UPPER(code) = UPPER($1)
+               AND active = TRUE
+               AND (expires_at IS NULL OR expires_at > NOW())
+               AND (max_uses IS NULL OR used_count < max_uses)
+             RETURNING code`,
+            [appliedCoupon]
+          );
+          if (cUpd.rows.length === 0) {
+            const err = new Error('ظرفیت استفاده از این کد تخفیف تکمیل شده است.');
+            err.status = 409;
+            throw err;
+          }
+        }
         await client.query(`
           INSERT INTO payments (id, user_id, user_name, user_phone, plan_id, plan_title, days, original_price, discount_percent, coupon_code, amount_toman, gateway, status, ref_id, paid_at)
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,'coupon','paid',$11,NOW())
@@ -2694,19 +3145,27 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
     }
 
     const payCfg = getPaymentConfig(process.env);
+    let baseUrl = null;
+    if (payCfg.mode === 'zibal' || payCfg.mode === 'zarinpal') {
+      if (payCfg.mode === 'zibal' && !payCfg.zibalMerchant) {
+        return res.status(503).json({ error: 'درگاه زیبال پیکربندی نشده است (ZIBAL_MERCHANT).' });
+      }
+      if (payCfg.mode === 'zarinpal' && !payCfg.zarinpalMerchant) {
+        return res.status(503).json({ error: 'درگاه زرین‌پال پیکربندی نشده است (ZARINPAL_MERCHANT).' });
+      }
+      baseUrl = resolveBaseUrl(process.env);
+      if (!baseUrl) {
+        return res.status(503).json({ error: 'نشانی بازگشت پرداخت (BASE_URL) به‌درستی پیکربندی نشده است.' });
+      }
+    }
 
     await query(`
       INSERT INTO payments (id, user_id, user_name, user_phone, plan_id, plan_title, days, original_price, discount_percent, coupon_code, amount_toman, gateway, status)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending')
     `, [orderId, req.user.id, req.user.name, req.user.phone, plan.id, plan.title, plan.days, plan.price, discountPercent, appliedCoupon, finalAmountToman, payCfg.mode]);
 
-    const baseUrl = String(process.env.BASE_URL || `${req.protocol}://${req.get('host')}`).trim().replace(/\/+$/, '');
-
     // درگاه واقعی زیبال (Zibal)
     if (payCfg.mode === 'zibal') {
-      if (!payCfg.zibalMerchant) {
-        return res.status(503).json({ error: 'درگاه زیبال پیکربندی نشده است (ZIBAL_MERCHANT).' });
-      }
       try {
         const zResp = await fetchWithTimeout('https://gateway.zibal.ir/v1/request', {
           method: 'POST',
@@ -2714,7 +3173,7 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
           body: JSON.stringify({
             merchant: payCfg.zibalMerchant,
             amount: finalAmountToman * 10,
-            callbackUrl: `${baseUrl}/api/payment/callback/zibal?orderId=${orderId}`,
+            callbackUrl: `${baseUrl}/api/payment/callback/zibal?orderId=${encodeURIComponent(orderId)}`,
             orderId,
             description: `خرید ${plan.title} - رزیدنت‌پرو`
           })
@@ -2729,17 +3188,18 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
             paymentUrl: `https://gateway.zibal.ir/start/${zData.trackId}`
           });
         }
-        return res.status(502).json({ error: 'خطا در اتصال به درگاه زیبال: ' + (zData.message || zData.result) });
+        await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]).catch(() => {});
+        console.error('Zibal request rejected:', zData.result, zData.message);
+        return res.status(502).json({ error: 'خطا در اتصال به درگاه زیبال.' });
       } catch (e) {
-        return res.status(502).json({ error: 'عدم دسترسی به سرور زیبال: ' + e.message });
+        await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]).catch(() => {});
+        console.error('Zibal request error:', e.message);
+        return res.status(502).json({ error: 'عدم دسترسی به سرور زیبال.' });
       }
     }
 
     // درگاه واقعی زرین‌پال (Zarinpal v4 + پشتیبانی از ZARINPAL_SANDBOX)
     if (payCfg.mode === 'zarinpal') {
-      if (!payCfg.zarinpalMerchant) {
-        return res.status(503).json({ error: 'درگاه زرین‌پال پیکربندی نشده است (ZARINPAL_MERCHANT).' });
-      }
       try {
         const zpResp = await fetchWithTimeout(payCfg.zarinpalRequestUrl, {
           method: 'POST',
@@ -2747,7 +3207,7 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
           body: JSON.stringify({
             merchant_id: payCfg.zarinpalMerchant,
             amount: finalAmountToman * 10,
-            callback_url: `${baseUrl}/api/payment/callback/zarinpal?orderId=${orderId}`,
+            callback_url: `${baseUrl}/api/payment/callback/zarinpal?orderId=${encodeURIComponent(orderId)}`,
             description: `خرید ${plan.title} - رزیدنت‌پرو`
           })
         }, 15000);
@@ -2761,9 +3221,13 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
             paymentUrl: `${payCfg.zarinpalStartPayBase}/${zpData.data.authority}`
           });
         }
+        await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]).catch(() => {});
+        console.error('Zarinpal request rejected:', zpData?.data?.code || zpData?.errors);
         return res.status(502).json({ error: 'خطا در اتصال به درگاه زرین‌پال.' });
       } catch (e) {
-        return res.status(502).json({ error: 'عدم دسترسی به زرین‌پال: ' + e.message });
+        await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [orderId]).catch(() => {});
+        console.error('Zarinpal request error:', e.message);
+        return res.status(502).json({ error: 'عدم دسترسی به زرین‌پال.' });
       }
     }
 
@@ -2809,11 +3273,12 @@ app.post('/api/payment/sandbox-complete', paymentLimiter, requireAuth, async (re
         return { cancelled: true };
       }
 
-      const refId = 'SBX-' + Math.floor(10000000 + Math.random() * 90000000);
+      const refId = 'SBX-' + crypto.randomBytes(6).toString('hex').toUpperCase();
       await client.query(
         `UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW() WHERE id = $2`,
         [refId, payment.id]
       );
+      await consumeCouponOnPaidTx(client, payment.coupon_code);
       const updatedUser = await activateUserSubscriptionTx(client, req.user.id, payment.days);
       return { refId, user: updatedUser, planTitle: payment.plan_title };
     });
@@ -2826,104 +3291,201 @@ app.post('/api/payment/sandbox-complete', paymentLimiter, requireAuth, async (re
       message: `اشتراک ${tx.planTitle} با موفقیت فعال شد!`
     });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در تکمیل پرداخت.' });
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'خطا در تکمیل پرداخت.' });
   }
 });
 
-// Callback زیبال (با قفل تراکنش، چک مبلغ و جلوگیری از شارژ تکراری)
-app.get('/api/payment/callback/zibal', async (req, res) => {
-  const { orderId, trackId, success } = req.query;
-  if (!orderId || String(success) !== '1') {
-    if (orderId) await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [String(orderId)]).catch(() => {});
-    return res.redirect('/?payment=failed');
-  }
+// Callback زیبال (Fail-closed، قفل تراکنش، چک مبلغ و شناسه سفارش، محافظت در برابر خطای موقت شبکه)
+app.get('/api/payment/callback/zibal', paymentLimiter, async (req, res) => {
+  const orderId = String(req.query.orderId || '').trim();
+  const trackIdStr = String(req.query.trackId || '').trim();
+  const successStr = String(req.query.success || '').trim();
+
+  if (!orderId) return res.redirect('/?payment=failed');
 
   try {
-    const pCheck = await query('SELECT * FROM payments WHERE id = $1', [String(orderId)]);
+    const pCheck = await query('SELECT * FROM payments WHERE id = $1', [orderId]);
     const payment = pCheck.rows[0];
-    if (!payment) return res.redirect('/?payment=failed');
-    if (payment.status === 'paid') return res.redirect(`/?payment=success&ref=${encodeURIComponent(payment.ref_id || '')}`);
-    if (payment.track_id && String(payment.track_id) !== String(trackId)) {
+    if (!payment || payment.gateway !== 'zibal') return res.redirect('/?payment=failed');
+    if (payment.status === 'paid') {
+      return res.redirect(`/?payment=success&ref=${encodeURIComponent(payment.ref_id || '')}`);
+    }
+    if (payment.status !== 'pending') return res.redirect('/?payment=failed');
+
+    if (successStr !== '1') {
+      await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [payment.id]).catch(() => {});
+      return res.redirect('/?payment=failed');
+    }
+
+    const numericTrackId = Number(trackIdStr);
+    if (!/^\d+$/.test(trackIdStr) || !Number.isSafeInteger(numericTrackId) || numericTrackId <= 0) {
+      return res.redirect('/?payment=failed');
+    }
+    // Fail-closed: track_id MUST exist in DB and strictly match callback param
+    if (!payment.track_id || String(payment.track_id) !== trackIdStr) {
+      return res.redirect('/?payment=failed');
+    }
+
+    const dupTrack = await query(
+      `SELECT id FROM payments WHERE track_id = $1 AND status = 'paid' AND id <> $2 LIMIT 1`,
+      [trackIdStr, payment.id]
+    );
+    if (dupTrack.rows.length > 0) {
       return res.redirect('/?payment=failed');
     }
 
     const payCfg = getPaymentConfig(process.env);
     if (!payCfg.zibalMerchant) return res.redirect('/?payment=failed');
 
-    const vResp = await fetchWithTimeout('https://gateway.zibal.ir/v1/verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ merchant: payCfg.zibalMerchant, trackId: Number(trackId) })
-    }, 15000);
-    const vData = await vResp.json();
-
-    const expectedRial = payment.amount_toman * 10;
-    const amountOk = vData.amount === undefined || Number(vData.amount) === expectedRial;
-
-    if ((vData.result === 100 || vData.result === 201) && amountOk) {
-      const refId = String(vData.refNumber || trackId);
-      await withTransaction(async (client) => {
-        const lock = await client.query('SELECT status, user_id, days FROM payments WHERE id = $1 FOR UPDATE', [payment.id]);
-        if (lock.rows[0]?.status !== 'pending') return;
-        await client.query(`UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW() WHERE id = $2`, [refId, payment.id]);
-        await activateUserSubscriptionTx(client, lock.rows[0].user_id, lock.rows[0].days);
-      });
-      return res.redirect(`/?payment=success&ref=${encodeURIComponent(refId)}`);
+    let vResp;
+    let vData;
+    try {
+      vResp = await fetchWithTimeout('https://gateway.zibal.ir/v1/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ merchant: payCfg.zibalMerchant, trackId: numericTrackId })
+      }, 15000);
+      if (!vResp.ok) {
+        console.error('Zibal verify HTTP error:', vResp.status);
+        return res.redirect('/?payment=failed');
+      }
+      vData = await vResp.json();
+    } catch (netErr) {
+      // Transient network/timeout error: do NOT permanently mark pending payment as failed
+      console.error('Zibal verify transient error:', netErr.message);
+      return res.redirect('/?payment=failed');
     }
-  } catch (e) {
-    console.error('Zibal verify error:', e.message);
-  }
-  await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [String(orderId)]).catch(() => {});
-  res.redirect('/?payment=failed');
-});
 
-// Callback زرین‌پال v4 (جدید و کامل در نسخه ۲.۰ + پشتیبانی از ZARINPAL_SANDBOX)
-app.get('/api/payment/callback/zarinpal', async (req, res) => {
-  const { orderId, Authority, Status } = req.query;
-  if (!orderId || String(Status) !== 'OK' || !Authority) {
-    if (orderId) await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [String(orderId)]).catch(() => {});
+    const expectedRial = Number(payment.amount_toman) * 10;
+    const amountOk = vData?.amount !== undefined && vData?.amount !== null && Number(vData.amount) === expectedRial;
+    const orderIdOk = vData?.orderId === undefined || vData?.orderId === null || String(vData.orderId) === String(payment.id);
+
+    if ((vData?.result === 100 || vData?.result === 201) && amountOk && orderIdOk) {
+      const refId = String(vData.refNumber || trackIdStr);
+      const outcome = await withTransaction(async (client) => {
+        const upd = await client.query(
+          `UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW()
+           WHERE id = $2 AND status = 'pending'
+           RETURNING user_id, days, coupon_code`,
+          [refId, payment.id]
+        );
+        if (upd.rows.length === 0) {
+          const cur = await client.query('SELECT status, ref_id FROM payments WHERE id = $1', [payment.id]);
+          if (cur.rows[0]?.status === 'paid') {
+            return { ok: true, refId: cur.rows[0].ref_id || refId };
+          }
+          return { ok: false };
+        }
+        await consumeCouponOnPaidTx(client, upd.rows[0].coupon_code);
+        await activateUserSubscriptionTx(client, upd.rows[0].user_id, upd.rows[0].days);
+        return { ok: true, refId };
+      });
+      if (!outcome.ok) return res.redirect('/?payment=failed');
+      return res.redirect(`/?payment=success&ref=${encodeURIComponent(outcome.refId)}`);
+    }
+
+    // Explicit gateway decline or amount/orderId mismatch
+    await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [payment.id]).catch(() => {});
+    return res.redirect('/?payment=failed');
+  } catch (e) {
+    console.error('Zibal callback error:', e.message);
     return res.redirect('/?payment=failed');
   }
+});
+
+// Callback زرین‌پال v4 (Fail-closed، قفل تراکنش، چک authority و محافظت در برابر خطای موقت شبکه)
+app.get('/api/payment/callback/zarinpal', paymentLimiter, async (req, res) => {
+  const orderId = String(req.query.orderId || '').trim();
+  const authority = String(req.query.Authority || '').trim();
+  const statusStr = String(req.query.Status || '').trim();
+
+  if (!orderId) return res.redirect('/?payment=failed');
 
   try {
-    const pCheck = await query('SELECT * FROM payments WHERE id = $1', [String(orderId)]);
+    const pCheck = await query('SELECT * FROM payments WHERE id = $1', [orderId]);
     const payment = pCheck.rows[0];
-    if (!payment) return res.redirect('/?payment=failed');
-    if (payment.status === 'paid') return res.redirect(`/?payment=success&ref=${encodeURIComponent(payment.ref_id || '')}`);
-    if (payment.authority && String(payment.authority) !== String(Authority)) {
+    if (!payment || payment.gateway !== 'zarinpal') return res.redirect('/?payment=failed');
+    if (payment.status === 'paid') {
+      return res.redirect(`/?payment=success&ref=${encodeURIComponent(payment.ref_id || '')}`);
+    }
+    if (payment.status !== 'pending') return res.redirect('/?payment=failed');
+
+    if (statusStr !== 'OK' || !authority) {
+      await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [payment.id]).catch(() => {});
+      return res.redirect('/?payment=failed');
+    }
+
+    // Fail-closed: authority MUST exist in DB and strictly match callback param
+    if (!payment.authority || String(payment.authority) !== authority) {
+      return res.redirect('/?payment=failed');
+    }
+
+    const dupAuth = await query(
+      `SELECT id FROM payments WHERE authority = $1 AND status = 'paid' AND id <> $2 LIMIT 1`,
+      [authority, payment.id]
+    );
+    if (dupAuth.rows.length > 0) {
       return res.redirect('/?payment=failed');
     }
 
     const payCfg = getPaymentConfig(process.env);
     if (!payCfg.zarinpalMerchant) return res.redirect('/?payment=failed');
 
-    const vResp = await fetchWithTimeout(payCfg.zarinpalVerifyUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        merchant_id: payCfg.zarinpalMerchant,
-        amount: payment.amount_toman * 10,
-        authority: String(Authority)
-      })
-    }, 15000);
-    const vData = await vResp.json();
-    const code = vData?.data?.code;
-
-    if (code === 100 || code === 101) {
-      const refId = String(vData.data.ref_id || Authority);
-      await withTransaction(async (client) => {
-        const lock = await client.query('SELECT status, user_id, days FROM payments WHERE id = $1 FOR UPDATE', [payment.id]);
-        if (lock.rows[0]?.status !== 'pending') return;
-        await client.query(`UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW() WHERE id = $2`, [refId, payment.id]);
-        await activateUserSubscriptionTx(client, lock.rows[0].user_id, lock.rows[0].days);
-      });
-      return res.redirect(`/?payment=success&ref=${encodeURIComponent(refId)}`);
+    let vResp;
+    let vData;
+    try {
+      vResp = await fetchWithTimeout(payCfg.zarinpalVerifyUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          merchant_id: payCfg.zarinpalMerchant,
+          amount: Number(payment.amount_toman) * 10,
+          authority
+        })
+      }, 15000);
+      if (!vResp.ok) {
+        console.error('Zarinpal verify HTTP error:', vResp.status);
+        return res.redirect('/?payment=failed');
+      }
+      vData = await vResp.json();
+    } catch (netErr) {
+      // Transient network/timeout error: do NOT permanently mark pending payment as failed
+      console.error('Zarinpal verify transient error:', netErr.message);
+      return res.redirect('/?payment=failed');
     }
+
+    const code = vData?.data?.code;
+    if (code === 100 || code === 101) {
+      const refId = String(vData.data.ref_id || authority);
+      const outcome = await withTransaction(async (client) => {
+        const upd = await client.query(
+          `UPDATE payments SET status = 'paid', ref_id = $1, paid_at = NOW()
+           WHERE id = $2 AND status = 'pending'
+           RETURNING user_id, days, coupon_code`,
+          [refId, payment.id]
+        );
+        if (upd.rows.length === 0) {
+          const cur = await client.query('SELECT status, ref_id FROM payments WHERE id = $1', [payment.id]);
+          if (cur.rows[0]?.status === 'paid') {
+            return { ok: true, refId: cur.rows[0].ref_id || refId };
+          }
+          return { ok: false };
+        }
+        await consumeCouponOnPaidTx(client, upd.rows[0].coupon_code);
+        await activateUserSubscriptionTx(client, upd.rows[0].user_id, upd.rows[0].days);
+        return { ok: true, refId };
+      });
+      if (!outcome.ok) return res.redirect('/?payment=failed');
+      return res.redirect(`/?payment=success&ref=${encodeURIComponent(outcome.refId)}`);
+    }
+
+    // Explicit gateway decline
+    await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [payment.id]).catch(() => {});
+    return res.redirect('/?payment=failed');
   } catch (e) {
-    console.error('Zarinpal verify error:', e.message);
+    console.error('Zarinpal callback error:', e.message);
+    return res.redirect('/?payment=failed');
   }
-  await query(`UPDATE payments SET status = 'failed' WHERE id = $1 AND status = 'pending'`, [String(orderId)]).catch(() => {});
-  res.redirect('/?payment=failed');
 });
 
 // ================= Admin Panel APIs (Scalable & Paginated) =================
@@ -2959,6 +3521,7 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
     ]);
 
     const aiConfig = await loadAiConfig();
+    const masterCode = getAdminMasterCode();
 
     res.json({
       stats: {
@@ -2976,9 +3539,17 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
       meta: metaRes.rows[0]?.value || {},
       aiConfig: getAiRuntimeStatus(aiConfig),
       allowedAutoModels: ALLOWED_AUTO_MODELS,
-      adminCodes: codesRes.rows.map(c => ({
-        code: c.code, label: c.label, maxUses: c.max_uses, usedCount: c.used_count, active: c.active
-      })),
+      adminCodes: codesRes.rows.map(c => {
+        const isMaster = Boolean(masterCode && safeSecretEqual(c.code, masterCode));
+        return {
+          code: isMaster ? '***' : c.code,
+          label: c.label,
+          maxUses: c.max_uses,
+          usedCount: c.used_count,
+          active: c.active,
+          isMaster
+        };
+      }),
       coupons: couponsRes.rows.map(c => ({
         code: c.code, percent: c.percent, label: c.label, active: c.active
       })),
@@ -3000,7 +3571,7 @@ app.get('/api/admin/questions', requireAdmin, async (req, res) => {
     const limit = Math.min(100, Math.max(5, parseInt(req.query.limit, 10) || 25));
     const offset = (page - 1) * limit;
     const subjectId = req.query.subjectId && req.query.subjectId !== 'all' ? String(req.query.subjectId) : null;
-    const search = String(req.query.search || '').trim();
+    const search = String(req.query.search || '').trim().slice(0, 120);
     const vipFilter = req.query.vip;
 
     const conds = ['1=1'];
@@ -3011,8 +3582,9 @@ app.get('/api/admin/questions', requireAdmin, async (req, res) => {
     if (vipFilter === 'true') { conds.push(`is_vip = TRUE`); }
     else if (vipFilter === 'false') { conds.push(`is_vip = FALSE`); }
     if (search) {
-      conds.push(`(stem ILIKE $${idx} OR subtopic ILIKE $${idx} OR reference ILIKE $${idx} OR id ILIKE $${idx})`);
-      params.push(`%${search}%`);
+      const escapedSearch = escapeLike(search, 120);
+      conds.push(`(stem ILIKE $${idx} ESCAPE '\\' OR subtopic ILIKE $${idx} ESCAPE '\\' OR reference ILIKE $${idx} ESCAPE '\\' OR id ILIKE $${idx} ESCAPE '\\')`);
+      params.push(`%${escapedSearch}%`);
       idx++;
     }
 
@@ -3090,12 +3662,12 @@ app.post('/api/admin/questions', requireAdmin, async (req, res) => {
     const stem = String(q.stem || '').trim();
     const subjectId = String(q.subjectId || '').trim();
     const options = Array.isArray(q.options) ? q.options.map(o => String(o || '').trim()) : [];
-    const correctIndex = Number(q.correctIndex);
+    const correctIndex = parseStrictChoiceIndex(q.correctIndex);
 
     if (!subjectId || stem.length < 5 || options.length !== 4 || options.some(o => !o)) {
       return res.status(400).json({ error: 'اطلاعات سوال ناقص است (درس، متن سوال و دقیقاً ۴ گزینه غیرخالی الزامی است).' });
     }
-    if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex > 3) {
+    if (correctIndex === null) {
       return res.status(400).json({ error: 'شماره گزینه صحیح باید بین ۰ تا ۳ باشد.' });
     }
 
@@ -3126,7 +3698,9 @@ app.post('/api/admin/questions', requireAdmin, async (req, res) => {
       JSON.stringify(tax.concept_ids), tax.mapping_confidence, tax.review_status
     ]);
 
-    res.status(201).json({ question: rows[0], message: 'سوال جدید با موفقیت به بانک آزمون اضافه شد.' });
+    invalidateCatalogCaches();
+    const { stem_hash: _omitStemHash, ...safeQuestion } = rows[0];
+    res.status(201).json({ question: safeQuestion, message: 'سوال جدید با موفقیت به بانک آزمون اضافه شد.' });
   } catch (err) {
     if (err.status === 400) return res.status(400).json({ error: err.message });
     if (err.code === '23505') return res.status(409).json({ error: 'این سوال قبلاً با همین متن در بانک ثبت شده است (تکراری).' });
@@ -3147,9 +3721,12 @@ app.put('/api/admin/questions/:id', requireAdmin, async (req, res) => {
     const options = Array.isArray(q.options) && q.options.length === 4
       ? q.options.map(o => String(o || '').trim())
       : old.options;
-    const correctIndex = q.correctIndex !== undefined ? Number(q.correctIndex) : Number(old.correct_index);
+    const correctIndex = q.correctIndex !== undefined ? parseStrictChoiceIndex(q.correctIndex) : Number(old.correct_index);
 
-    if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex > 3 || options.some(o => !o)) {
+    if (stem.length < 5) {
+      return res.status(400).json({ error: 'متن سوال باید حداقل ۵ کاراکتر باشد.' });
+    }
+    if (correctIndex === null || !Array.isArray(options) || options.length !== 4 || options.some(o => !o)) {
       return res.status(400).json({ error: 'گزینه‌ها یا شماره پاسخ صحیح نامعتبر است.' });
     }
 
@@ -3195,15 +3772,18 @@ app.put('/api/admin/questions/:id', requireAdmin, async (req, res) => {
       req.params.id
     ]);
 
-    res.json({ question: rows[0], message: 'سوال با موفقیت ویرایش شد.' });
+    invalidateCatalogCaches();
+    const { stem_hash: _omitStemHash, ...safeQuestion } = rows[0];
+    res.json({ question: safeQuestion, message: 'سوال با موفقیت ویرایش شد.' });
   } catch (err) {
     if (err.status === 400) return res.status(400).json({ error: err.message });
     if (err.code === '23505') return res.status(409).json({ error: 'متن ویرایش‌شده با یک سوال دیگر در همین درس تکراری است.' });
+    if (err.code === '23503') return res.status(400).json({ error: 'شناسه درس انتخاب‌شده نامعتبر است.' });
     res.status(500).json({ error: 'خطا در ویرایش سوال.' });
   }
 });
 
-app.delete('/api/admin/questions', requireAdmin, async (req, res) => {
+app.delete('/api/admin/questions', requireAdmin, adminDestructiveLimiter, async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     if (body.confirmAll !== true) {
@@ -3247,6 +3827,12 @@ app.delete('/api/admin/questions', requireAdmin, async (req, res) => {
       return count;
     });
 
+    if (deletedCount > 0) invalidateCatalogCaches();
+    auditLog('admin_questions_bulk_deleted', req, {
+      scope: isAllSubjects ? 'all' : rawSubject,
+      deletedCount
+    });
+
     res.json({
       deletedCount,
       scope: isAllSubjects ? 'all' : rawSubject,
@@ -3280,6 +3866,8 @@ app.delete('/api/admin/questions/:id', requireAdmin, async (req, res) => {
       return true;
     });
     if (!deleted) return res.status(404).json({ error: 'سوال یافت نشد.' });
+    invalidateCatalogCaches();
+    auditLog('admin_question_deleted', req, { questionId: req.params.id });
     res.json({ message: 'سوال با موفقیت حذف شد.' });
   } catch (err) {
     res.status(500).json({ error: 'خطا در حذف سوال.' });
@@ -3287,7 +3875,7 @@ app.delete('/api/admin/questions/:id', requireAdmin, async (req, res) => {
 });
 
 // ورود گروهی هوشمند و تکه‌بندی‌شده (تا ۵۰۰ سوال در هر بسته با نرمال‌سازی، حذف تکرار و جداسازی خطای هر ردیف)
-app.post('/api/admin/questions/bulk', requireAdmin, async (req, res) => {
+app.post('/api/admin/questions/bulk', requireAdmin, adminBatchLimiter, async (req, res) => {
   try {
     const items = req.body.questions;
     if (!Array.isArray(items) || items.length === 0) {
@@ -3335,55 +3923,111 @@ app.post('/api/admin/questions/bulk', requireAdmin, async (req, res) => {
     }
 
     if (analysis.validQuestions.length > 0) {
-      await withTransaction(async (client) => {
-        for (let i = 0; i < analysis.validQuestions.length; i++) {
-          const entry = analysis.validQuestions[i];
-          const q = entry.question;
-          const spName = `sp_bulk_q_${i}`;
-          try {
-            await client.query(`SAVEPOINT ${spName}`);
-            const stemHash = computeStemHash(q.subjectId, q.stem);
-            const id = 'q-' + crypto.randomBytes(6).toString('hex');
-            const tax = resolveRecordTaxonomy({
-              subjectId: q.subjectId,
-              subtopic: q.subtopic,
-              stem: q.stem,
-              options: q.options,
-              explanation: q.explanation,
-              reference: q.reference,
-              conceptIds: q.conceptIds
-            });
+      const prepared = analysis.validQuestions.map((entry) => {
+        const q = entry.question;
+        const tax = resolveRecordTaxonomy({
+          subjectId: q.subjectId,
+          subtopic: q.subtopic,
+          stem: q.stem,
+          options: q.options,
+          explanation: q.explanation,
+          reference: q.reference,
+          conceptIds: q.conceptIds
+        });
+        return {
+          entry,
+          q,
+          tax,
+          id: 'q-' + crypto.randomBytes(6).toString('hex'),
+          stemHash: computeStemHash(q.subjectId, q.stem)
+        };
+      });
 
+      const CHUNK_SIZE = 25;
+      await withTransaction(async (client) => {
+        for (let start = 0; start < prepared.length; start += CHUNK_SIZE) {
+          const chunk = prepared.slice(start, start + CHUNK_SIZE);
+          const spChunk = `sp_bulk_chunk_${start}`;
+          try {
+            await client.query(`SAVEPOINT ${spChunk}`);
+            const valuesSql = [];
+            const params = [];
+            let p = 1;
+            for (const item of chunk) {
+              valuesSql.push(`($${p},$${p + 1},$${p + 2},$${p + 3},$${p + 4},$${p + 5},$${p + 6},$${p + 7},$${p + 8},$${p + 9},$${p + 10}::jsonb,$${p + 11},$${p + 12},$${p + 13},$${p + 14},'published',$${p + 15}::jsonb,$${p + 16},$${p + 17})`);
+              params.push(
+                item.id, item.q.subjectId, item.q.subtopic || 'عمومی', item.q.year || 'تالیفی دوره ۵۴',
+                item.q.difficulty, Boolean(item.q.isVip), Boolean(item.q.cycle54Tag), item.q.reference || 'رفرنس دوره ۵۴',
+                item.q.stem, item.stemHash, JSON.stringify(item.q.options), item.q.correctIndex,
+                item.q.explanation || '', item.q.trapNote || '', sanitizeImageUrl(item.q.imageUrl),
+                JSON.stringify(item.tax.concept_ids), item.tax.mapping_confidence, item.tax.review_status
+              );
+              p += 18;
+            }
             const ins = await client.query(`
               INSERT INTO questions (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status, concept_ids, mapping_confidence, review_status)
-              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published',$16::jsonb,$17,$18)
+              VALUES ${valuesSql.join(',')}
               ON CONFLICT (stem_hash) DO NOTHING
-              RETURNING id
-            `, [
-              id, q.subjectId, q.subtopic || 'عمومی', q.year || 'تالیفی دوره ۵۴',
-              q.difficulty, Boolean(q.isVip), Boolean(q.cycle54Tag), q.reference || 'رفرنس دوره ۵۴',
-              q.stem, stemHash, JSON.stringify(q.options), q.correctIndex,
-              q.explanation || '', q.trapNote || '', sanitizeImageUrl(q.imageUrl),
-              JSON.stringify(tax.concept_ids), tax.mapping_confidence, tax.review_status
-            ]);
-            await client.query(`RELEASE SAVEPOINT ${spName}`);
+              RETURNING id, review_status
+            `, params);
+            await client.query(`RELEASE SAVEPOINT ${spChunk}`);
 
-            if (ins.rows.length > 0) {
+            for (const row of ins.rows) {
               added++;
-              if (tax.review_status === 'verified') verifiedCount++;
-              else if (tax.review_status === 'pending_review') pendingReviewCount++;
+              if (row.review_status === 'verified') verifiedCount++;
+              else if (row.review_status === 'pending_review') pendingReviewCount++;
               else unmappedCount++;
-            } else {
-              skippedDuplicates++;
             }
-          } catch (rowErr) {
-            try { await client.query(`ROLLBACK TO SAVEPOINT ${spName}`); } catch {}
-            invalidCount++;
-            pushRowError(entry.rowNumber, `خطای ثبت در دیتابیس (${rowErr.code || 'DB'})`, q.stem);
+            skippedDuplicates += (chunk.length - ins.rows.length);
+          } catch {
+            // Fall back to row-by-row isolation only for a failing chunk
+            await client.query(`ROLLBACK TO SAVEPOINT ${spChunk}`).catch(() => {});
+            await client.query(`RELEASE SAVEPOINT ${spChunk}`).catch(() => {});
+            for (let j = 0; j < chunk.length; j++) {
+              const item = chunk[j];
+              const spRow = `sp_bulk_r_${start}_${j}`;
+              try {
+                await client.query(`SAVEPOINT ${spRow}`);
+                const ins = await client.query(`
+                  INSERT INTO questions (id, subject_id, subtopic, year, difficulty, is_vip, cycle54_tag, reference, stem, stem_hash, options, correct_index, explanation, trap_note, image_url, status, concept_ids, mapping_confidence, review_status)
+                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'published',$16::jsonb,$17,$18)
+                  ON CONFLICT (stem_hash) DO NOTHING
+                  RETURNING id
+                `, [
+                  item.id, item.q.subjectId, item.q.subtopic || 'عمومی', item.q.year || 'تالیفی دوره ۵۴',
+                  item.q.difficulty, Boolean(item.q.isVip), Boolean(item.q.cycle54Tag), item.q.reference || 'رفرنس دوره ۵۴',
+                  item.q.stem, item.stemHash, JSON.stringify(item.q.options), item.q.correctIndex,
+                  item.q.explanation || '', item.q.trapNote || '', sanitizeImageUrl(item.q.imageUrl),
+                  JSON.stringify(item.tax.concept_ids), item.tax.mapping_confidence, item.tax.review_status
+                ]);
+                await client.query(`RELEASE SAVEPOINT ${spRow}`);
+                if (ins.rows.length > 0) {
+                  added++;
+                  if (item.tax.review_status === 'verified') verifiedCount++;
+                  else if (item.tax.review_status === 'pending_review') pendingReviewCount++;
+                  else unmappedCount++;
+                } else {
+                  skippedDuplicates++;
+                }
+              } catch (rowErr) {
+                await client.query(`ROLLBACK TO SAVEPOINT ${spRow}`).catch(() => {});
+                await client.query(`RELEASE SAVEPOINT ${spRow}`).catch(() => {});
+                invalidCount++;
+                pushRowError(item.entry.rowNumber, `خطای ثبت در دیتابیس (${rowErr.code || 'DB'})`, item.q.stem);
+              }
+            }
           }
+        }
+
+        if (added > 0) {
+          await client.query(
+            `INSERT INTO app_meta (key, value) VALUES ('questions_seeded', 'true'::jsonb) ON CONFLICT (key) DO NOTHING`
+          );
         }
       });
     }
+
+    if (added > 0) invalidateCatalogCaches();
 
     res.json({
       added,
@@ -3443,7 +4087,6 @@ app.post('/api/admin/ai/generate-lesson', requireAdmin, aiLimiter, async (req, r
 
     const selectedConcepts = validIds.slice(0, 5).map((id) => idx.conceptMap.get(id)).filter(Boolean);
     const primaryConcept = selectedConcepts[0];
-    const { SUBJECT_CODE_TO_DB_ID } = require('./public/syllabus-engine');
     const dbSubjectId = SUBJECT_CODE_TO_DB_ID[primaryConcept.subject_code] || 'internal';
 
     // واکشی سوالات واقعی مرتبط با این concept_idها (اولویت اول) + سوالات هم‌درس
@@ -3493,19 +4136,43 @@ app.post('/api/admin/ai/generate-lesson', requireAdmin, aiLimiter, async (req, r
     });
   } catch (err) {
     console.error('Admin AI generate-lesson error:', err);
-    res.status(err.status || 500).json({ error: err.message || 'خطا در تولید هوشمند درسنامه.' });
+    res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'خطا در تولید هوشمند درسنامه.' });
   }
 });
+
+function sanitizePearls(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.map(p => String(p || '').trim().slice(0, 500)).filter(Boolean).slice(0, 50);
+}
+
+function sanitizeDdxTable(raw) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.headers)) return null;
+  const headers = raw.headers.map(h => String(h || '').trim().slice(0, 120)).filter(Boolean).slice(0, 10);
+  if (headers.length === 0) return null;
+  const rows = Array.isArray(raw.rows)
+    ? raw.rows
+        .filter(Array.isArray)
+        .slice(0, 40)
+        .map(r => headers.map((_, idx) => String(r[idx] ?? '').trim().slice(0, 300)))
+    : [];
+  return { headers, rows };
+}
 
 app.post('/api/admin/lessons', requireAdmin, async (req, res) => {
   try {
     const l = req.body;
-    if (!l.subjectId || !l.title) {
+    const subjectId = String(l.subjectId || '').trim();
+    const title = String(l.title || '').trim();
+    if (!subjectId || !title) {
       return res.status(400).json({ error: 'انتخاب درس و عنوان درسنامه الزامی است.' });
     }
+    const subjCheck = await query('SELECT id FROM subjects WHERE id = $1', [subjectId]);
+    if (subjCheck.rows.length === 0) {
+      return res.status(400).json({ error: 'شناسه درس انتخاب‌شده نامعتبر است.' });
+    }
     const id = 'les-' + crypto.randomBytes(5).toString('hex');
-    const pearls = Array.isArray(l.pearls) ? l.pearls.filter(Boolean) : [];
-    const ddxTable = l.ddxTable && Array.isArray(l.ddxTable.headers) && l.ddxTable.headers.length > 0 ? l.ddxTable : null;
+    const pearls = sanitizePearls(l.pearls);
+    const ddxTable = sanitizeDdxTable(l.ddxTable);
     let linkedQuestionIds = [];
     const rawLinked = Array.isArray(l.linkedQuestionIds)
       ? l.linkedQuestionIds.map(String).filter(Boolean).slice(0, 20)
@@ -3516,9 +4183,9 @@ app.post('/api/admin/lessons', requireAdmin, async (req, res) => {
     }
 
     const tax = resolveRecordTaxonomy({
-      subjectId: String(l.subjectId).trim(),
+      subjectId,
       subtopic: String(l.subtopic || 'مبحث کلیدی').trim(),
-      title: String(l.title).trim(),
+      title,
       summary: `${l.summary || ''} ${l.firstStep || ''} ${l.bestTreatment || ''}`,
       reference: String(l.reference || '').trim(),
       conceptIds: l.conceptIds ?? l.concept_ids
@@ -3529,17 +4196,19 @@ app.post('/api/admin/lessons', requireAdmin, async (req, res) => {
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb,$15::jsonb,$16::jsonb,$17,$18)
       RETURNING *
     `, [
-      id, String(l.subjectId).trim(), String(l.subtopic || 'مبحث کلیدی').trim(), String(l.title).trim(),
-      Number(l.readMinutes) || 5, Boolean(l.cycle54Update), Boolean(l.isVip),
+      id, subjectId, String(l.subtopic || 'مبحث کلیدی').trim(), title,
+      Math.max(1, Math.min(180, Number(l.readMinutes) || 5)), Boolean(l.cycle54Update), Boolean(l.isVip),
       String(l.reference || 'رفرنس دوره ۵۴').trim(), String(l.summary || '').trim(),
       String(l.firstStep || '').trim(), String(l.bestTreatment || '').trim(),
       JSON.stringify(pearls), String(l.trap || '').trim(), ddxTable ? JSON.stringify(ddxTable) : null,
       JSON.stringify(linkedQuestionIds),
       JSON.stringify(tax.concept_ids), tax.mapping_confidence, tax.review_status
     ]);
+    invalidateCatalogCaches();
     res.status(201).json({ lesson: rows[0], message: 'درسنامه بالینی با موفقیت منتشر شد.' });
   } catch (err) {
     if (err.status === 400) return res.status(400).json({ error: err.message });
+    if (err.code === '23503') return res.status(400).json({ error: 'شناسه درس انتخاب‌شده نامعتبر است.' });
     res.status(500).json({ error: 'خطا در ثبت درسنامه.' });
   }
 });
@@ -3550,10 +4219,19 @@ app.put('/api/admin/lessons/:id', requireAdmin, async (req, res) => {
     const old = cur.rows[0];
     if (!old) return res.status(404).json({ error: 'درسنامه یافت نشد.' });
     const l = req.body;
-    const pearls = Array.isArray(l.pearls) ? l.pearls.filter(Boolean) : old.pearls;
-    const ddxTable = l.ddxTable !== undefined
-      ? (l.ddxTable && Array.isArray(l.ddxTable.headers) && l.ddxTable.headers.length > 0 ? l.ddxTable : null)
-      : old.ddx_table;
+    const nextSubjectId = String(l.subjectId || old.subject_id).trim();
+    const nextTitle = String(l.title ?? old.title).trim();
+    if (!nextTitle) {
+      return res.status(400).json({ error: 'عنوان درسنامه نمی‌تواند خالی باشد.' });
+    }
+    if (l.subjectId && nextSubjectId !== old.subject_id) {
+      const subjCheck = await query('SELECT id FROM subjects WHERE id = $1', [nextSubjectId]);
+      if (subjCheck.rows.length === 0) {
+        return res.status(400).json({ error: 'شناسه درس انتخاب‌شده نامعتبر است.' });
+      }
+    }
+    const pearls = l.pearls !== undefined ? sanitizePearls(l.pearls) : old.pearls;
+    const ddxTable = l.ddxTable !== undefined ? sanitizeDdxTable(l.ddxTable) : old.ddx_table;
 
     let linkedQuestionIds = Array.isArray(old.linked_question_ids) ? old.linked_question_ids : [];
     if (Array.isArray(l.linkedQuestionIds)) {
@@ -3573,9 +4251,9 @@ app.put('/api/admin/lessons/:id', requireAdmin, async (req, res) => {
     };
     if (l.conceptIds !== undefined || l.concept_ids !== undefined) {
       tax = resolveRecordTaxonomy({
-        subjectId: String(l.subjectId || old.subject_id).trim(),
+        subjectId: nextSubjectId,
         subtopic: String(l.subtopic ?? old.subtopic).trim(),
-        title: String(l.title ?? old.title).trim(),
+        title: nextTitle,
         summary: String(l.summary ?? old.summary).trim(),
         conceptIds: l.conceptIds ?? l.concept_ids
       }, { strictExplicit: true });
@@ -3589,8 +4267,8 @@ app.put('/api/admin/lessons/:id', requireAdmin, async (req, res) => {
         concept_ids=$15::jsonb, mapping_confidence=$16, review_status=$17, updated_at=NOW()
       WHERE id=$18 RETURNING *
     `, [
-      String(l.subjectId || old.subject_id).trim(), String(l.subtopic ?? old.subtopic).trim(),
-      String(l.title ?? old.title).trim(), Number(l.readMinutes) || old.read_minutes,
+      nextSubjectId, String(l.subtopic ?? old.subtopic).trim(),
+      nextTitle, Math.max(1, Math.min(180, Number(l.readMinutes) || old.read_minutes)),
       typeof l.cycle54Update === 'boolean' ? l.cycle54Update : old.cycle54_update,
       typeof l.isVip === 'boolean' ? l.isVip : old.is_vip,
       String(l.reference ?? old.reference).trim(), String(l.summary ?? old.summary).trim(),
@@ -3599,9 +4277,11 @@ app.put('/api/admin/lessons/:id', requireAdmin, async (req, res) => {
       ddxTable ? JSON.stringify(ddxTable) : null, JSON.stringify(linkedQuestionIds),
       JSON.stringify(tax.concept_ids), tax.mapping_confidence, tax.review_status, req.params.id
     ]);
+    invalidateCatalogCaches();
     res.json({ lesson: rows[0], message: 'درسنامه ویرایش شد.' });
   } catch (err) {
     if (err.status === 400) return res.status(400).json({ error: err.message });
+    if (err.code === '23503') return res.status(400).json({ error: 'شناسه درس انتخاب‌شده نامعتبر است.' });
     res.status(500).json({ error: 'خطا در ویرایش درسنامه.' });
   }
 });
@@ -3610,6 +4290,7 @@ app.delete('/api/admin/lessons/:id', requireAdmin, async (req, res) => {
   try {
     const r = await query('DELETE FROM lessons WHERE id = $1 RETURNING id', [req.params.id]);
     if (r.rows.length === 0) return res.status(404).json({ error: 'درسنامه یافت نشد.' });
+    invalidateCatalogCaches();
     res.json({ message: 'درسنامه حذف شد.' });
   } catch {
     res.status(500).json({ error: 'خطا در حذف درسنامه.' });
@@ -3622,10 +4303,10 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(50, Math.max(5, parseInt(req.query.limit, 10) || 20));
     const offset = (page - 1) * limit;
-    const search = String(req.query.search || '').trim();
+    const search = String(req.query.search || '').trim().slice(0, 120);
 
-    const where = search ? `WHERE name ILIKE $1 OR phone ILIKE $1` : '';
-    const params = search ? [`%${search}%`] : [];
+    const where = search ? `WHERE name ILIKE $1 ESCAPE '\\' OR phone ILIKE $1 ESCAPE '\\'` : '';
+    const params = search ? [`%${escapeLike(search, 120)}%`] : [];
     const cnt = await query(`SELECT COUNT(*)::int AS total FROM users ${where}`, params);
     const total = cnt.rows[0]?.total || 0;
 
@@ -3648,6 +4329,8 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
 app.patch('/api/admin/users/:id', requireAdmin, async (req, res) => {
   try {
     const targetId = req.params.id;
+    let roleChangedTo = null;
+    let vipDaysGranted = null;
     const updated = await withTransaction(async (client) => {
       const r = await client.query('SELECT * FROM users WHERE id = $1 FOR UPDATE', [targetId]);
       const target = r.rows[0];
@@ -3664,22 +4347,31 @@ app.patch('/api/admin/users/:id', requireAdmin, async (req, res) => {
           throw err;
         }
         await client.query('UPDATE users SET role = $1 WHERE id = $2', [req.body.role, targetId]);
+        roleChangedTo = req.body.role;
       }
 
-      if (typeof req.body.grantVipDays === 'number') {
-        if (req.body.grantVipDays <= 0) {
+      if (typeof req.body.grantVipDays === 'number' && Number.isFinite(req.body.grantVipDays)) {
+        const safeDays = Math.min(3650, req.body.grantVipDays);
+        if (safeDays <= 0) {
           await client.query('UPDATE users SET vip_until = NULL WHERE id = $1', [targetId]);
+          vipDaysGranted = 0;
         } else {
-          await activateUserSubscriptionTx(client, targetId, req.body.grantVipDays);
+          await activateUserSubscriptionTx(client, targetId, safeDays);
+          vipDaysGranted = safeDays;
         }
       }
 
       const finalRes = await client.query('SELECT * FROM users WHERE id = $1', [targetId]);
       return finalRes.rows[0];
     });
+    auditLog('admin_user_updated', req, {
+      targetUserId: targetId,
+      roleChangedTo,
+      vipDaysGranted
+    });
     res.json({ user: sanitizeUser(updated), message: 'تغییرات کاربر اعمال شد.' });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'خطا در ویرایش کاربر.' });
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'خطا در ویرایش کاربر.' });
   }
 });
 
@@ -3695,6 +4387,7 @@ app.post('/api/admin/codes', requireAdmin, async (req, res) => {
       INSERT INTO admin_codes (code, label, max_uses, used_count, active)
       VALUES ($1,$2,$3,0,TRUE) RETURNING *
     `, [code, label, maxUses]);
+    auditLog('admin_code_created', req, { code, maxUses, label });
     res.status(201).json({ adminCode: rows[0], message: `کد ادمین ${code} ساخته شد.` });
   } catch (err) {
     if (err.code === '23505') return res.status(409).json({ error: 'این کد قبلاً ثبت شده است.' });
@@ -3703,8 +4396,16 @@ app.post('/api/admin/codes', requireAdmin, async (req, res) => {
 });
 
 app.delete('/api/admin/codes/:code', requireAdmin, async (req, res) => {
-  await query('DELETE FROM admin_codes WHERE code = $1', [req.params.code]);
-  res.json({ message: 'کد ادمین حذف شد.' });
+  try {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    if (!code) return res.status(400).json({ error: 'کد ادمین نامعتبر است.' });
+    const r = await query('DELETE FROM admin_codes WHERE UPPER(code) = $1 RETURNING code', [code]);
+    if (r.rows.length === 0) return res.status(404).json({ error: 'کد ادمین یافت نشد.' });
+    auditLog('admin_code_deleted', req, { code: r.rows[0].code });
+    res.json({ message: 'کد ادمین حذف شد.' });
+  } catch {
+    res.status(500).json({ error: 'خطا در حذف کد ادمین.' });
+  }
 });
 
 // مدیریت کدهای تخفیف
@@ -3721,6 +4422,7 @@ app.post('/api/admin/coupons', requireAdmin, async (req, res) => {
       ON CONFLICT (code) DO UPDATE SET percent = EXCLUDED.percent, label = EXCLUDED.label, active = TRUE
       RETURNING *
     `, [code, percent, label]);
+    auditLog('admin_coupon_created', req, { code, percent, label });
     res.status(201).json({ coupon: rows[0], message: `کد تخفیف ${code} (${percent}٪) فعال شد.` });
   } catch {
     res.status(500).json({ error: 'خطا در ثبت کد تخفیف.' });
@@ -3728,8 +4430,16 @@ app.post('/api/admin/coupons', requireAdmin, async (req, res) => {
 });
 
 app.delete('/api/admin/coupons/:code', requireAdmin, async (req, res) => {
-  await query('DELETE FROM coupons WHERE code = $1', [req.params.code]);
-  res.json({ message: 'کد تخفیف حذف شد.' });
+  try {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    if (!code) return res.status(400).json({ error: 'کد تخفیف نامعتبر است.' });
+    const r = await query('DELETE FROM coupons WHERE UPPER(code) = $1 RETURNING code', [code]);
+    if (r.rows.length === 0) return res.status(404).json({ error: 'کد تخفیف یافت نشد.' });
+    auditLog('admin_coupon_deleted', req, { code: r.rows[0].code });
+    res.json({ message: 'کد تخفیف حذف شد.' });
+  } catch {
+    res.status(500).json({ error: 'خطا در حذف کد تخفیف.' });
+  }
 });
 
 // تنظیمات تاریخ آزمون و متادیتا از پنل مدیریت
@@ -3737,28 +4447,52 @@ app.patch('/api/admin/meta', requireAdmin, async (req, res) => {
   try {
     const cur = await query(`SELECT value FROM app_meta WHERE key = 'main'`);
     const oldMeta = cur.rows[0]?.value || {};
+    let nextExamDate = oldMeta.examDate;
+    if (req.body.examDate !== undefined && String(req.body.examDate).trim() !== '') {
+      const candidate = String(req.body.examDate).trim();
+      const parsedMs = Date.parse(candidate);
+      if (!Number.isFinite(parsedMs)) {
+        return res.status(400).json({ error: 'فرمت تاریخ آزمون نامعتبر است (مثال معتبر: 2027-05-06T08:00:00+03:30).' });
+      }
+      nextExamDate = candidate;
+    }
     const nextMeta = {
       ...oldMeta,
       version: '2.0.0',
       examCycle: Number(req.body.examCycle) || oldMeta.examCycle || 54,
-      examDate: req.body.examDate ? String(req.body.examDate).trim() : oldMeta.examDate,
-      appName: req.body.appName ? String(req.body.appName).trim() : (oldMeta.appName || 'رزیدنت‌پرو ۵۴')
+      examDate: nextExamDate,
+      appName: req.body.appName ? String(req.body.appName).trim().slice(0, 100) : (oldMeta.appName || 'رزیدنت‌پرو ۵۴')
     };
     await query(
       `INSERT INTO app_meta (key, value, updated_at) VALUES ('main', $1::jsonb, NOW())
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
       [JSON.stringify(nextMeta)]
     );
+    auditLog('admin_meta_updated', req, { examCycle: nextMeta.examCycle, examDate: nextMeta.examDate });
     res.json({ meta: nextMeta, message: 'تنظیمات سیستم ذخیره شد.' });
   } catch {
     res.status(500).json({ error: 'خطا در ذخیره تنظیمات.' });
   }
 });
 
+function getSafeUrlOrigin(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return null;
+  try {
+    return new URL(s).origin;
+  } catch {
+    return null;
+  }
+}
+
 // تنظیمات ورود و اتصال API هوش مصنوعی (ویژه ادمین — بدون ذخیره یا نمایش کلید در مرورگر)
 app.get('/api/admin/ai-config', requireAdmin, async (req, res) => {
-  const cfg = await loadAiConfig();
-  res.json({ aiConfig: getAiRuntimeStatus(cfg), allowedAutoModels: ALLOWED_AUTO_MODELS });
+  try {
+    const cfg = await loadAiConfig();
+    res.json({ aiConfig: getAiRuntimeStatus(cfg), allowedAutoModels: ALLOWED_AUTO_MODELS });
+  } catch {
+    res.status(500).json({ error: 'خطا در دریافت تنظیمات API هوش مصنوعی.' });
+  }
 });
 
 app.patch('/api/admin/ai-config', requireAdmin, async (req, res) => {
@@ -3777,6 +4511,14 @@ app.patch('/api/admin/ai-config', requireAdmin, async (req, res) => {
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
       [JSON.stringify(nextCfg)]
     );
+    auditLog('admin_ai_config_updated', req, {
+      mode: nextCfg.mode,
+      autoModel: nextCfg.autoModel,
+      customBaseUrl: nextCfg.customBaseUrl,
+      customModel: nextCfg.customModel,
+      userAccess: nextCfg.userAccess,
+      dailyUserQuota: nextCfg.dailyUserQuota
+    });
     res.json({
       aiConfig: getAiRuntimeStatus(nextCfg),
       message: nextCfg.mode === 'manual'
@@ -3799,68 +4541,127 @@ app.post('/api/admin/ai-config/test', aiLimiter, requireAdmin, async (req, res) 
     }
     const existing = await loadAiConfig();
     const candidateCfg = sanitizeAiConfig({ ...existing, ...body });
+
+    if (candidateCfg.mode === 'manual') {
+      const targetUrl = candidateCfg.customBaseUrl || String(process.env.CUSTOM_AI_BASE_URL || '').trim();
+      const targetOrigin = getSafeUrlOrigin(targetUrl);
+      const allowedOrigins = new Set(
+        [
+          getSafeUrlOrigin(existing.customBaseUrl),
+          getSafeUrlOrigin(process.env.CUSTOM_AI_BASE_URL)
+        ].filter(Boolean)
+      );
+      if (!targetOrigin || !allowedOrigins.has(targetOrigin)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'برای جلوگیری از افشای کلید سرور، تست اتصال دستی فقط برای مبدا (Origin) ذخیره‌شده یا تنظیم‌شده در CUSTOM_AI_BASE_URL مجاز است.'
+        });
+      }
+    }
+
     const result = await testAiConnection(candidateCfg);
+    auditLog('admin_ai_config_tested', req, { mode: result.mode, model: result.model, ok: true });
     res.json({
       ...result,
       message: `اتصال به سرویس هوش مصنوعی (${result.mode === 'manual' ? 'API دستی' : 'API خودکار برنامه'} · ${result.model}) با موفقیت تایید شد (${result.latencyMs}ms).`
     });
   } catch (err) {
-    res.status(err.status || 502).json({ ok: false, error: err.message || 'تست اتصال ناموفق بود.' });
+    res.status(err.status || 502).json({ ok: false, error: err.status && err.status < 500 ? err.message : 'تست اتصال ناموفق بود.' });
   }
 });
 
 // ================= Cycle 54 Taxonomy, High-Yield Engine & Admin Review Queue =================
 
-app.get('/api/syllabus/stats', optionalAuth, async (req, res) => {
+app.get('/api/syllabus/stats', publicReadLimiter, optionalAuth, async (req, res) => {
   try {
     const idx = getServerSyllabusIndex();
-    const [qRes, lRes, cRes, progRes] = await Promise.all([
-      query(`SELECT id, year, concept_ids, review_status FROM questions WHERE status = 'published'`),
-      query(`SELECT id, concept_ids FROM lessons`),
-      query(`SELECT id, concept_ids FROM study_capsules`),
+    let baseStats = getCachedValue('syllabus_stats_base');
+
+    const [progRes] = await Promise.all([
       req.user
         ? query(`SELECT concept_id, attempts, correct_count, mastery_pct, last_practiced_at FROM user_concept_progress WHERE user_id = $1`, [req.user.id])
-        : Promise.resolve({ rows: [] })
+        : Promise.resolve({ rows: [] }),
+      baseStats
+        ? Promise.resolve()
+        : (async () => {
+            const [qRes, lRes, cRes] = await Promise.all([
+              query(`SELECT id, year, concept_ids, review_status FROM questions WHERE status = 'published'`),
+              query(`SELECT id, concept_ids FROM lessons`),
+              query(`SELECT id, concept_ids FROM study_capsules`)
+            ]);
+
+            const questionsByConcept = {};
+            const lessonCounts = {};
+            const capsuleCounts = {};
+            let verifiedQuestions = 0;
+            let pendingReviewQuestions = 0;
+            let unmappedQuestions = 0;
+
+            for (const q of qRes.rows) {
+              if (q.review_status === 'verified') verifiedQuestions += 1;
+              else if (q.review_status === 'pending_review') pendingReviewQuestions += 1;
+              else unmappedQuestions += 1;
+
+              const ids = Array.isArray(q.concept_ids) ? q.concept_ids : [];
+              for (const cid of ids) {
+                if (!idx.conceptMap.has(cid)) continue;
+                if (!questionsByConcept[cid]) questionsByConcept[cid] = [];
+                questionsByConcept[cid].push({ id: q.id, year: q.year });
+              }
+            }
+
+            for (const l of lRes.rows) {
+              const ids = Array.isArray(l.concept_ids) ? l.concept_ids : [];
+              for (const cid of ids) {
+                if (!idx.conceptMap.has(cid)) continue;
+                lessonCounts[cid] = (lessonCounts[cid] || 0) + 1;
+              }
+            }
+
+            for (const c of cRes.rows) {
+              const ids = Array.isArray(c.concept_ids) ? c.concept_ids : [];
+              for (const cid of ids) {
+                if (!idx.conceptMap.has(cid)) continue;
+                capsuleCounts[cid] = (capsuleCounts[cid] || 0) + 1;
+              }
+            }
+
+            const conceptBase = {};
+            let conceptsWithQuestions = 0;
+            for (const concept of idx.concepts) {
+              const linked = questionsByConcept[concept.concept_id] || [];
+              if (linked.length > 0) conceptsWithQuestions += 1;
+              const priority = computeConceptPriority(concept, linked);
+              conceptBase[concept.concept_id] = {
+                questionCount: linked.length,
+                lessonCount: lessonCounts[concept.concept_id] || 0,
+                capsuleCount: capsuleCounts[concept.concept_id] || 0,
+                priorityScore: priority.score,
+                rawFormulaScore: priority.rawFormulaScore,
+                usedFallback: priority.usedFallback,
+                priorityTier: priority.priorityTier,
+                yearCounts: priority.counts
+              };
+            }
+
+            baseStats = {
+              schemaVersion: idx.schema_version,
+              examCycle: idx.exam_cycle,
+              totals: {
+                ...idx.totals,
+                conceptsWithQuestions,
+                totalPublishedQuestions: qRes.rows.length,
+                verifiedQuestions,
+                pendingReviewQuestions,
+                unmappedQuestions
+              },
+              conceptBase
+            };
+            setCachedValue('syllabus_stats_base', baseStats);
+          })()
     ]);
 
-    const questionsByConcept = new Map();
-    const lessonCounts = new Map();
-    const capsuleCounts = new Map();
     const userProgressMap = new Map();
-
-    let verifiedQuestions = 0;
-    let pendingReviewQuestions = 0;
-    let unmappedQuestions = 0;
-
-    for (const q of qRes.rows) {
-      if (q.review_status === 'verified') verifiedQuestions += 1;
-      else if (q.review_status === 'pending_review') pendingReviewQuestions += 1;
-      else unmappedQuestions += 1;
-
-      const ids = Array.isArray(q.concept_ids) ? q.concept_ids : [];
-      for (const cid of ids) {
-        if (!idx.conceptMap.has(cid)) continue;
-        if (!questionsByConcept.has(cid)) questionsByConcept.set(cid, []);
-        questionsByConcept.get(cid).push({ id: q.id, year: q.year });
-      }
-    }
-
-    for (const l of lRes.rows) {
-      const ids = Array.isArray(l.concept_ids) ? l.concept_ids : [];
-      for (const cid of ids) {
-        if (!idx.conceptMap.has(cid)) continue;
-        lessonCounts.set(cid, (lessonCounts.get(cid) || 0) + 1);
-      }
-    }
-
-    for (const c of cRes.rows) {
-      const ids = Array.isArray(c.concept_ids) ? c.concept_ids : [];
-      for (const cid of ids) {
-        if (!idx.conceptMap.has(cid)) continue;
-        capsuleCounts.set(cid, (capsuleCounts.get(cid) || 0) + 1);
-      }
-    }
-
     for (const p of progRes.rows) {
       userProgressMap.set(p.concept_id, {
         attempts: Number(p.attempts || 0),
@@ -3871,25 +4672,13 @@ app.get('/api/syllabus/stats', optionalAuth, async (req, res) => {
     }
 
     const byConcept = {};
-    let conceptsWithQuestions = 0;
     let masteredConcepts = 0;
-
     for (const concept of idx.concepts) {
-      const linked = questionsByConcept.get(concept.concept_id) || [];
-      if (linked.length > 0) conceptsWithQuestions += 1;
-      const priority = computeConceptPriority(concept, linked);
+      const base = baseStats.conceptBase[concept.concept_id];
       const uProg = userProgressMap.get(concept.concept_id) || { attempts: 0, correctCount: 0, masteryPct: 0, lastPracticedAt: null };
       if (uProg.attempts > 0 && uProg.masteryPct >= 75) masteredConcepts += 1;
-
       byConcept[concept.concept_id] = {
-        questionCount: linked.length,
-        lessonCount: lessonCounts.get(concept.concept_id) || 0,
-        capsuleCount: capsuleCounts.get(concept.concept_id) || 0,
-        priorityScore: priority.score,
-        rawFormulaScore: priority.rawFormulaScore,
-        usedFallback: priority.usedFallback,
-        priorityTier: priority.priorityTier,
-        yearCounts: priority.counts,
+        ...base,
         masteryPct: uProg.masteryPct,
         attempts: uProg.attempts,
         correctCount: uProg.correctCount
@@ -3897,16 +4686,11 @@ app.get('/api/syllabus/stats', optionalAuth, async (req, res) => {
     }
 
     res.json({
-      schemaVersion: idx.schema_version,
-      examCycle: idx.exam_cycle,
+      schemaVersion: baseStats.schemaVersion,
+      examCycle: baseStats.examCycle,
       totals: {
-        ...idx.totals,
-        conceptsWithQuestions,
-        masteredConcepts,
-        totalPublishedQuestions: qRes.rows.length,
-        verifiedQuestions,
-        pendingReviewQuestions,
-        unmappedQuestions
+        ...baseStats.totals,
+        masteredConcepts
       },
       byConcept
     });
@@ -4034,7 +4818,7 @@ app.get('/api/admin/taxonomy/review-queue', requireAdmin, async (req, res) => {
     const idx = getServerSyllabusIndex();
     const statusFilter = String(req.query.status || 'needs_review').trim();
     const subjectId = req.query.subjectId && req.query.subjectId !== 'all' ? String(req.query.subjectId).trim() : null;
-    const search = String(req.query.search || '').trim();
+    const search = String(req.query.search || '').trim().slice(0, 120);
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(50, Math.max(5, parseInt(req.query.limit, 10) || 20));
     const offset = (page - 1) * limit;
@@ -4044,7 +4828,8 @@ app.get('/api/admin/taxonomy/review-queue', requireAdmin, async (req, res) => {
     let pIdx = 1;
 
     if (statusFilter === 'needs_review') {
-      conds.push(`(review_status IN ('pending_review', 'unmapped') OR mapping_confidence < ${REVIEW_CONFIDENCE_THRESHOLD})`);
+      conds.push(`(review_status IN ('pending_review', 'unmapped') OR mapping_confidence < $${pIdx++})`);
+      params.push(REVIEW_CONFIDENCE_THRESHOLD);
     } else if (VALID_REVIEW_STATUSES.includes(statusFilter)) {
       conds.push(`review_status = $${pIdx++}`);
       params.push(statusFilter);
@@ -4056,8 +4841,9 @@ app.get('/api/admin/taxonomy/review-queue', requireAdmin, async (req, res) => {
     }
 
     if (search) {
-      conds.push(`(stem ILIKE $${pIdx} OR subtopic ILIKE $${pIdx} OR id ILIKE $${pIdx})`);
-      params.push(`%${search}%`);
+      const escapedSearch = escapeLike(search, 120);
+      conds.push(`(stem ILIKE $${pIdx} ESCAPE '\\' OR subtopic ILIKE $${pIdx} ESCAPE '\\' OR id ILIKE $${pIdx} ESCAPE '\\')`);
+      params.push(`%${escapedSearch}%`);
       pIdx++;
     }
 
@@ -4172,6 +4958,7 @@ app.patch('/api/admin/taxonomy/questions/:id', requireAdmin, async (req, res) =>
       RETURNING id, concept_ids, mapping_confidence, review_status
     `, [JSON.stringify(finalIds), confidence, reviewStatus, qId]);
 
+    invalidateCatalogCaches();
     res.json({
       question: {
         id: rows[0].id,
@@ -4204,7 +4991,8 @@ app.get('/api/admin/taxonomy/auto-tag-queue', requireAdmin, async (req, res) => 
     } else if (scope === 'pending_review') {
       conds.push(`review_status = 'pending_review'`);
     } else if (scope === 'needs_review') {
-      conds.push(`review_status IN ('unmapped', 'pending_review')`);
+      conds.push(`(review_status IN ('unmapped', 'pending_review') OR mapping_confidence < $${pIdx++})`);
+      params.push(REVIEW_CONFIDENCE_THRESHOLD);
     }
     // scope === 'all' => کل سوالات بانک (حتی برای بازبینی چنددوره‌ای مجدد)
 
@@ -4243,7 +5031,11 @@ app.get('/api/admin/taxonomy/auto-tag-queue', requireAdmin, async (req, res) => 
 });
 
 // اجرای موتور برچسب‌گذاری بسته‌مجموعه چنددوره (۲ یا ۳ دور بررسی AI + بازبینی مستقل + داوری نهایی)
-app.post('/api/admin/taxonomy/auto-tag', requireAdmin, adminBatchLimiter, async (req, res) => {
+app.post('/api/admin/taxonomy/auto-tag', requireAdmin, (req, res, next) => {
+  return req.body?.mode === 'ai'
+    ? adminAiBatchLimiter(req, res, next)
+    : adminBatchLimiter(req, res, next);
+}, async (req, res) => {
   try {
     const idx = getServerSyllabusIndex();
     const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -4251,7 +5043,7 @@ app.post('/api/admin/taxonomy/auto-tag', requireAdmin, adminBatchLimiter, async 
     const scope = String(body.scope || 'needs_review').trim();
     const passes = Math.max(2, Math.min(3, parseInt(body.passes, 10) || 2));
     const subjectId = body.subjectId && body.subjectId !== 'all' ? String(body.subjectId).trim() : null;
-    const maxBatch = mode === 'ai' ? 12 : 250;
+    const maxBatch = mode === 'ai' ? 10 : 250;
     const questionIds = Array.isArray(body.questionIds)
       ? body.questionIds.map(String).filter(Boolean).slice(0, maxBatch)
       : null;
@@ -4276,7 +5068,8 @@ app.post('/api/admin/taxonomy/auto-tag', requireAdmin, adminBatchLimiter, async 
       } else if (scope === 'pending_review') {
         conds.push(`review_status = 'pending_review'`);
       } else if (scope !== 'all') {
-        conds.push(`review_status IN ('unmapped', 'pending_review')`);
+        conds.push(`(review_status IN ('unmapped', 'pending_review') OR mapping_confidence < $${pIdx++})`);
+        params.push(REVIEW_CONFIDENCE_THRESHOLD);
       }
       if (subjectId) {
         conds.push(`subject_id = $${pIdx++}`);
@@ -4316,7 +5109,7 @@ app.post('/api/admin/taxonomy/auto-tag', requireAdmin, adminBatchLimiter, async 
       engineInfo = batchOut.engineInfo;
       fallbackError = batchOut.lastFallbackError;
 
-      for (const q of targetRows) {
+      const updates = targetRows.map((q) => {
         const result = batchOut.resultsById.get(q.id) || autoTagRecordClosedSet(idx, {
           subjectId: q.subject_id,
           subtopic: q.subtopic,
@@ -4325,14 +5118,21 @@ app.post('/api/admin/taxonomy/auto-tag', requireAdmin, adminBatchLimiter, async 
           explanation: q.explanation,
           reference: q.reference
         });
+        return { q, result };
+      });
 
-        await query(
-          `UPDATE questions
-           SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3, updated_at = NOW()
-           WHERE id = $4`,
-          [JSON.stringify(result.concept_ids), result.mapping_confidence, result.review_status, q.id]
-        );
+      await withTransaction(async (client) => {
+        for (const { q, result } of updates) {
+          await client.query(
+            `UPDATE questions
+             SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3, updated_at = NOW()
+             WHERE id = $4`,
+            [JSON.stringify(result.concept_ids), result.mapping_confidence, result.review_status, q.id]
+          );
+        }
+      });
 
+      for (const { q, result } of updates) {
         if (result.review_status === 'verified') verifiedCount += 1;
         else if (result.review_status === 'pending_review') pendingCount += 1;
         else unmappedCount += 1;
@@ -4354,24 +5154,31 @@ app.post('/api/admin/taxonomy/auto-tag', requireAdmin, adminBatchLimiter, async 
           routedSubjectCodes: result.routedSubjectCodes || []
         });
       }
-    } else {
-      for (const q of targetRows) {
-        const result = autoTagRecordClosedSet(idx, {
+    } else if (targetRows.length > 0) {
+      const updates = targetRows.map((q) => ({
+        q,
+        result: autoTagRecordClosedSet(idx, {
           subjectId: q.subject_id,
           subtopic: q.subtopic,
           stem: q.stem,
           options: Array.isArray(q.options) ? q.options : [],
           explanation: q.explanation,
           reference: q.reference
-        });
+        })
+      }));
 
-        await query(
-          `UPDATE questions
-           SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3, updated_at = NOW()
-           WHERE id = $4`,
-          [JSON.stringify(result.concept_ids), result.mapping_confidence, result.review_status, q.id]
-        );
+      await withTransaction(async (client) => {
+        for (const { q, result } of updates) {
+          await client.query(
+            `UPDATE questions
+             SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3, updated_at = NOW()
+             WHERE id = $4`,
+            [JSON.stringify(result.concept_ids), result.mapping_confidence, result.review_status, q.id]
+          );
+        }
+      });
 
+      for (const { q, result } of updates) {
         if (result.review_status === 'verified') verifiedCount += 1;
         else if (result.review_status === 'pending_review') pendingCount += 1;
         else unmappedCount += 1;
@@ -4391,6 +5198,8 @@ app.post('/api/admin/taxonomy/auto-tag', requireAdmin, adminBatchLimiter, async 
       }
     }
 
+    if (processed.length > 0) invalidateCatalogCaches();
+
     res.json({
       mode,
       passes: mode === 'ai' ? passes : 1,
@@ -4408,7 +5217,7 @@ app.post('/api/admin/taxonomy/auto-tag', requireAdmin, adminBatchLimiter, async 
     });
   } catch (err) {
     console.error('Auto-tag taxonomy error:', err);
-    res.status(err.status || 500).json({ error: err.message || 'خطا در اجرای موتور برچسب‌گذاری بسته‌مجموعه.' });
+    res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'خطا در اجرای موتور برچسب‌گذاری بسته‌مجموعه.' });
   }
 });
 
@@ -4421,13 +5230,22 @@ app.all(['/api', '/api/*'], (req, res) => {
 app.use(express.static(FRONTEND_PATHS.frontendDir, {
   maxAge: '1h',
   setHeaders: (res, filePath) => {
+    const normalized = filePath.replace(/\\/g, '/');
+    if (normalized.includes('/assets/fonts/')) {
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+      return;
+    }
+    if (normalized.includes('/assets/visuals/')) {
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return;
+    }
     if (
-      filePath.endsWith('sw.js') ||
-      filePath.endsWith('.html') ||
-      filePath.endsWith('.js') ||
-      filePath.endsWith('.mjs') ||
-      filePath.endsWith('.css') ||
-      filePath.endsWith('manifest.json')
+      normalized.endsWith('/sw.js') ||
+      normalized.endsWith('.html') ||
+      normalized.endsWith('.js') ||
+      normalized.endsWith('.mjs') ||
+      normalized.endsWith('.css') ||
+      normalized.endsWith('/manifest.json')
     ) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     }
@@ -4444,16 +5262,85 @@ app.get('*', (req, res) => {
   if (req.path === '/api' || req.path.startsWith('/api/')) {
     return res.status(404).json({ error: 'مسیر API درخواستی یافت نشد.' });
   }
-  res.sendFile(FRONTEND_PATHS.indexHtmlPath);
+  res.sendFile(FRONTEND_PATHS.indexHtmlPath, (err) => {
+    if (err && !res.headersSent) {
+      console.error('Failed to send index.html:', err.message);
+      res.status(err.statusCode === 404 ? 404 : 500).json({ error: 'خطا در بارگذاری صفحه اصلی.' });
+    }
+  });
 });
 
-// ================= Boot Server (Phusion Passenger + Standard Node Compatible) =================
+// ================= Global JSON Error Middleware =================
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400 && 'body' in err)) {
+    return res.status(400).json({ error: 'ساختار JSON ارسالی نامعتبر است.' });
+  }
+  if (err?.type === 'entity.too.large' || err?.status === 413) {
+    return res.status(413).json({ error: 'حجم داده ارسالی بیش از حد مجاز است.' });
+  }
+  console.error('Unhandled request error:', err?.stack || err?.message || err);
+  return res.status(500).json({ error: 'خطای داخلی سرور رخ داد.' });
+});
+
+// ================= Boot Server & Graceful Shutdown (Passenger + Standard Node Compatible) =================
 let serverInstance = null;
 let startPromise = null;
+let shutdownPromise = null;
+let lifecycleHandlersRegistered = false;
+
+async function shutdown(signal) {
+  if (shutdownPromise) return shutdownPromise;
+  console.info(`ℹ️ Received ${signal}; shutting down gracefully...`);
+  shutdownPromise = (async () => {
+    const forceTimer = setTimeout(() => {
+      console.error('⚠️ Graceful shutdown timed out; forcing exit.');
+      process.exit(1);
+    }, 10000);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+
+    try {
+      if (serverInstance) {
+        await new Promise((resolve) => serverInstance.close(() => resolve()));
+        serverInstance = null;
+        startPromise = null;
+      }
+      await pool.end();
+    } catch (err) {
+      console.error('Error during graceful shutdown:', err.message);
+    } finally {
+      clearTimeout(forceTimer);
+    }
+  })();
+  return shutdownPromise;
+}
+
+function registerLifecycleHandlers() {
+  if (lifecycleHandlersRegistered) return;
+  lifecycleHandlersRegistered = true;
+
+  for (const sig of ['SIGTERM', 'SIGINT']) {
+    process.once(sig, () => {
+      shutdown(sig).finally(() => process.exit(0));
+    });
+  }
+
+  process.on('unhandledRejection', (reason) => {
+    console.error('❌ Unhandled promise rejection:', reason);
+  });
+
+  process.on('uncaughtException', (err) => {
+    console.error('❌ Uncaught exception:', err);
+    shutdown('uncaughtException').finally(() => process.exit(1));
+  });
+}
 
 async function start() {
   if (serverInstance) return serverInstance;
   if (startPromise) return startPromise;
+
+  registerLifecycleHandlers();
 
   startPromise = (async () => {
     await initDatabase();
@@ -4468,6 +5355,9 @@ async function start() {
             ? `http://${listenCfg.host}:${listenCfg.target}`
             : String(listenCfg.target);
         console.log(`🚀 ResiPro PWA v2.0 running on ${label} (Payment: ${payCfg.mode})`);
+        if (String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production' && payCfg.mode === 'sandbox') {
+          console.warn('⚠️ PAYMENT_MODE is unset or "sandbox" in production; switch to PAYMENT_MODE=zibal|zarinpal and configure BASE_URL before accepting live payments.');
+        }
         resolve(serverInstance);
       };
 
@@ -4490,7 +5380,8 @@ async function start() {
   try {
     return await startPromise;
   } catch (err) {
-    console.error('❌ Failed to start server (PostgreSQL init failed):', err);
+    startPromise = null;
+    console.error('❌ Failed to start server:', err);
     if (require.main === module) {
       process.exit(1);
     }
@@ -4502,4 +5393,4 @@ if (require.main === module && process.env.SKIP_SERVER_AUTOSTART !== '1') {
   start();
 }
 
-module.exports = { app, start };
+module.exports = { app, start, shutdown };

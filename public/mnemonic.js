@@ -43,6 +43,23 @@
   // Client-side instant cache for repeated first-attempt queries (0ms response)
   const CLIENT_CACHE = new Map();
   let activeFetchController = null;
+  let activeSpeechController = null;
+  const activeRejectControllers = new Map();
+
+  function abortAllMnemonicRequests() {
+    if (activeFetchController) {
+      try { activeFetchController.abort(); } catch {}
+      activeFetchController = null;
+    }
+    if (activeSpeechController) {
+      try { activeSpeechController.abort(); } catch {}
+      activeSpeechController = null;
+    }
+    for (const ctrl of activeRejectControllers.values()) {
+      try { ctrl.abort(); } catch {}
+    }
+    activeRejectControllers.clear();
+  }
 
   const mnState = {
     isOpen: false,
@@ -145,11 +162,24 @@
     return `${lang}::${items.map((x) => x.toLowerCase()).join('|')}`;
   }
 
+  let mnUidSeq = 0;
+  function nextMnUid(prefix) {
+    mnUidSeq += 1;
+    return `${prefix}-${Date.now().toString(36)}-${mnUidSeq.toString(36)}`;
+  }
+
   function loadSavedMnemonics() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed : [];
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((x) => x && typeof x === 'object' && typeof x.code === 'string')
+        .map((x) => ({
+          ...x,
+          mapping: Array.isArray(x.mapping) ? x.mapping : [],
+          steps: Array.isArray(x.steps) ? x.steps : []
+        }));
     } catch {
       return [];
     }
@@ -200,7 +230,7 @@
     const code = language === 'en' ? letters.join('') : letters.join('‌');
     const spaced = letters.join(' - ');
     return {
-      uid: `mn-local-${Date.now().toString(36)}`,
+      uid: nextMnUid('mn-local'),
       code: language === 'en' ? code : `${code} (${spaced})`,
       style: 'acronym',
       meaning: language === 'en'
@@ -218,7 +248,7 @@
 
   function splitSpeechLocally(transcript, language) {
     const cleaned = String(transcript || '')
-      .replace(/(?:اول|ابتدا|بعدش|بعد از اون|بعد|سپس|هم بذار|هم بپوش|بذار|بپوش|آخر سر|در آخر|و آخر|آخرش)/g, '\n')
+      .replace(/(?:^|\s)(?:اول|ابتدا|بعدش|بعد از اون|بعد|سپس|هم بذار|هم بپوش|بذار|بپوش|آخر سر|در آخر|و آخر|آخرش)(?=\s|$|[،,;])/g, '\n')
       .replace(/[،,;]+/g, '\n')
       .replace(/\s+و\s+/g, '\n');
     const parts = cleaned
@@ -226,7 +256,7 @@
       .map((s) => s.trim())
       .filter((s) => s.length >= 2)
       .slice(0, 20);
-    if (parts.length < 2) return [String(transcript || '').trim()];
+    if (parts.length < 2) return String(transcript || '').trim();
     return parts.map((step, idx) => (language === 'en' ? `${idx + 1}. ${step}` : `${toFa(idx + 1)}. ${step}`)).join('\n');
   }
 
@@ -348,6 +378,8 @@
       mnState.activeTab = 'generator';
     }
 
+    mnState.errorMsg = '';
+    mnState.offlineFallbackOffered = false;
     mnState.isOpen = true;
     const overlay = document.getElementById('mnemonicOverlay');
     if (overlay) {
@@ -360,10 +392,9 @@
 
   function closeMnemonicModal() {
     stopVoiceRecognition({ skipParse: true });
-    if (activeFetchController) {
-      try { activeFetchController.abort(); } catch {}
-      activeFetchController = null;
-    }
+    abortAllMnemonicRequests();
+    mnState.loading = false;
+    mnState.parsingSpeech = false;
     mnState.quiz.active = false;
     mnState.isOpen = false;
     const overlay = document.getElementById('mnemonicOverlay');
@@ -533,6 +564,10 @@
     if (canRecordMedia) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!mnState.isOpen) {
+          try { stream.getTracks().forEach((t) => t.stop()); } catch {}
+          return;
+        }
         mnState.mediaStream = stream;
 
         const mime = pickSupportedAudioMime();
@@ -711,6 +746,12 @@
   }
 
   async function processRecordedAudioBlob(blob, mimeType) {
+    if (activeSpeechController) {
+      try { activeSpeechController.abort(); } catch {}
+    }
+    const controller = new AbortController();
+    activeSpeechController = controller;
+
     mnState.parsingSpeech = true;
     mnState.errorMsg = '';
     renderMnemonicBody();
@@ -721,9 +762,12 @@
       }
 
       const audioBase64 = await blobToBase64(blob);
+      if (controller.signal.aborted || !mnState.isOpen) return;
+
       const res = await fetch('/api/mnemonic/transcribe-audio', {
         method: 'POST',
         headers: buildRequestHeaders(),
+        signal: controller.signal,
         body: JSON.stringify({
           audioBase64,
           mimeType,
@@ -731,6 +775,7 @@
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || !mnState.isOpen) return;
       if (!res.ok) {
         throw new Error(data.error || 'خطا در تبدیل صدا به متن مراحل.');
       }
@@ -748,17 +793,33 @@
       }
       renderMnemonicBody();
 
-      if (detected.length >= 2) {
+      if (detected.length >= 2 && mnState.isOpen && !controller.signal.aborted) {
         await generateSuggestions({ isRegenerate: false });
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (!mnState.isOpen) return;
       mnState.parsingSpeech = false;
       mnState.errorMsg = err.message || 'خطا در پردازش صدای ضبط‌شده.';
       renderMnemonicBody();
+    } finally {
+      if (activeSpeechController === controller) {
+        activeSpeechController = null;
+        if (mnState.parsingSpeech) {
+          mnState.parsingSpeech = false;
+          if (mnState.isOpen) renderMnemonicBody();
+        }
+      }
     }
   }
 
   async function processSpokenTranscript(rawTranscript) {
+    if (activeSpeechController) {
+      try { activeSpeechController.abort(); } catch {}
+    }
+    const controller = new AbortController();
+    activeSpeechController = controller;
+
     mnState.parsingSpeech = true;
     mnState.errorMsg = '';
     renderMnemonicBody();
@@ -770,12 +831,14 @@
       const res = await fetch('/api/mnemonic/parse-speech', {
         method: 'POST',
         headers: buildRequestHeaders(),
+        signal: controller.signal,
         body: JSON.stringify({
           transcript: rawTranscript,
           language: mnState.language
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || !mnState.isOpen) return;
       if (!res.ok) {
         throw new Error(data.error || 'خطا در مرتب‌سازی هوشمند گفتار.');
       }
@@ -794,10 +857,12 @@
       renderMnemonicBody();
 
       // Automatically trigger acronym generation right after AI speech parsing
-      if (detected.length >= 2) {
+      if (detected.length >= 2 && mnState.isOpen && !controller.signal.aborted) {
         await generateSuggestions({ isRegenerate: false });
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (!mnState.isOpen) return;
       // Transparent local fallback so spoken text is never lost
       const fallbackText = splitSpeechLocally(rawTranscript, mnState.language);
       mnState.rawText = typeof fallbackText === 'string' ? fallbackText : rawTranscript;
@@ -805,6 +870,14 @@
       mnState.errorMsg = `${err.message || 'خطا در پردازش هوشمند گفتار'} — متن گفتاری به‌صورت محلی تفکیک شد و می‌توانید ویرایش کنید.`;
       syncInputSignature();
       renderMnemonicBody();
+    } finally {
+      if (activeSpeechController === controller) {
+        activeSpeechController = null;
+        if (mnState.parsingSpeech) {
+          mnState.parsingSpeech = false;
+          if (mnState.isOpen) renderMnemonicBody();
+        }
+      }
     }
   }
 
@@ -868,8 +941,13 @@
     if (activeFetchController) {
       try { activeFetchController.abort(); } catch {}
     }
+    for (const ctrl of activeRejectControllers.values()) {
+      try { ctrl.abort(); } catch {}
+    }
+    activeRejectControllers.clear();
     const controller = new AbortController();
     activeFetchController = controller;
+    const requestSig = mnState.inputSignature;
 
     mnState.loading = true;
     mnState.errorMsg = '';
@@ -897,6 +975,7 @@
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || !mnState.isOpen || mnState.inputSignature !== requestSig) return;
       if (!res.ok) {
         throw new Error(data.error || 'خطا در دریافت پیشنهاد از سرور هوش مصنوعی.');
       }
@@ -939,6 +1018,7 @@
       }
     } catch (err) {
       if (err && err.name === 'AbortError') return;
+      if (!mnState.isOpen || mnState.inputSignature !== requestSig) return;
       mnState.errorMsg = err.message || 'خطا در ارتباط با هوش مصنوعی.';
       mnState.offlineFallbackOffered = true;
       // Provide immediate local initial-letter fallback alongside clear error banner so user is never blocked
@@ -948,7 +1028,7 @@
       if (activeFetchController === controller) {
         activeFetchController = null;
         mnState.loading = false;
-        renderMnemonicBody();
+        if (mnState.isOpen) renderMnemonicBody();
       }
     }
   }
@@ -962,6 +1042,14 @@
 
     const items = syncInputSignature();
     if (items.length < 2) return;
+    const requestSig = mnState.inputSignature;
+
+    const prevCtrl = activeRejectControllers.get(uid);
+    if (prevCtrl) {
+      try { prevCtrl.abort(); } catch {}
+    }
+    const controller = new AbortController();
+    activeRejectControllers.set(uid, controller);
 
     // Immediately add rejected code to blacklist history
     if (target.code && !mnState.generatedHistory.includes(target.code)) {
@@ -989,6 +1077,7 @@
       const res = await fetch('/api/mnemonic', {
         method: 'POST',
         headers: buildRequestHeaders(),
+        signal: controller.signal,
         body: JSON.stringify({
           items,
           language: mnState.language,
@@ -1001,6 +1090,7 @@
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || !mnState.isOpen || mnState.inputSignature !== requestSig) return;
       if (!res.ok) {
         throw new Error(data.error || 'خطا در تولید ایده جایگزین.');
       }
@@ -1029,13 +1119,18 @@
         };
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (!mnState.isOpen || mnState.inputSignature !== requestSig) return;
       const currentIdx = mnState.suggestions.findIndex((s) => s.uid === uid);
       if (currentIdx >= 0) {
         mnState.suggestions[currentIdx] = { ...mnState.suggestions[currentIdx], loading: false };
       }
       mnState.errorMsg = err.message || 'خطا در دریافت ایده جدید.';
     } finally {
-      renderMnemonicBody();
+      if (activeRejectControllers.get(uid) === controller) {
+        activeRejectControllers.delete(uid);
+        if (mnState.isOpen) renderMnemonicBody();
+      }
     }
   }
 
@@ -1056,12 +1151,14 @@
         document.body.removeChild(ta);
       }
       if (btnEl) {
-        const prev = btnEl.innerHTML;
+        if (!btnEl.dataset.origHtml) btnEl.dataset.origHtml = btnEl.innerHTML;
+        if (btnEl._copyTimer) clearTimeout(btnEl._copyTimer);
         btnEl.classList.add('mn-copied');
         btnEl.innerHTML = `<span class="material-symbols-rounded" style="font-size:16px;">check</span><span>کپی شد</span>`;
-        setTimeout(() => {
+        btnEl._copyTimer = setTimeout(() => {
+          btnEl._copyTimer = null;
           btnEl.classList.remove('mn-copied');
-          btnEl.innerHTML = prev;
+          btnEl.innerHTML = btnEl.dataset.origHtml;
         }, 1800);
       }
       if (typeof showToast === 'function') showToast('متن سرواژه در حافظه کپی شد.', 'success');
@@ -1084,7 +1181,7 @@
     }
 
     const entry = {
-      id: existingIdx >= 0 ? list[existingIdx].id : `mn-save-${Date.now().toString(36)}`,
+      id: existingIdx >= 0 ? list[existingIdx].id : nextMnUid('mn-save'),
       code: item.code,
       style: item.style || 'acronym',
       meaning: item.meaning || '',
@@ -1146,7 +1243,12 @@
         }
         return;
       } catch (err) {
-        if (typeof showToast === 'function') showToast(err.message || 'خطا در ذخیره یادداشت تست.', 'error');
+        const badge = document.getElementById(`noteSavedBadge-${qId}`);
+        if (badge) badge.textContent = 'ذخیره‌نشده (خطا)';
+        if (typeof showToast === 'function') {
+          showToast(`${err.message || 'خطا در ذخیره یادداشت تست.'} — متن در کادر یادداشت قرار گرفت اما هنوز ذخیره نشده است.`, 'error');
+        }
+        return;
       }
     }
 
@@ -1213,7 +1315,7 @@
     q.elapsedSec = 0;
   }
 
-  function startSelfQuiz(itemOrQueue, { startIndex = 0, mode = null } = {}) {
+  function startSelfQuiz(itemOrQueue, { startIndex = 0, targetId = null, mode = null } = {}) {
     const rawList = Array.isArray(itemOrQueue) ? itemOrQueue : [itemOrQueue];
     const validQueue = rawList.filter((it) => it && Array.isArray(it.mapping) && it.mapping.length >= 2);
     if (!validQueue.length) {
@@ -1225,7 +1327,9 @@
     q.active = true;
     q.returnTab = mnState.activeTab;
     q.queue = validQueue;
-    q.queueIndex = Math.max(0, Math.min(validQueue.length - 1, startIndex));
+    const resolvedIdx = targetId ? validQueue.findIndex((it) => it.id === targetId || it.uid === targetId) : -1;
+    const finalIdx = resolvedIdx >= 0 ? resolvedIdx : startIndex;
+    q.queueIndex = Math.max(0, Math.min(validQueue.length - 1, finalIdx));
     prepareQuizRound(validQueue[q.queueIndex], mode || q.mode || 'order');
     renderMnemonicBody();
   }
@@ -1940,8 +2044,8 @@
       body.querySelectorAll('[data-mn-quiz-saved]').forEach((btn) => {
         btn.addEventListener('click', () => {
           const all = loadSavedMnemonics();
-          const idx = all.findIndex((x) => x.id === btn.dataset.mnQuizSaved);
-          if (idx >= 0) startSelfQuiz(all, { startIndex: idx });
+          const targetId = btn.dataset.mnQuizSaved;
+          if (all.some((x) => x.id === targetId)) startSelfQuiz(all, { targetId });
         });
       });
       body.querySelectorAll('[data-mn-del-saved]').forEach((btn) => {
@@ -2023,7 +2127,13 @@
         const nextLang = btn.dataset.mnLang === 'en' ? 'en' : 'fa';
         if (mnState.language === nextLang) return;
         if (mnState.isListening) stopVoiceRecognition({ skipParse: true });
+        abortAllMnemonicRequests();
+        mnState.loading = false;
         mnState.language = nextLang;
+        mnState.suggestions = [];
+        mnState.lastStrategyLabel = '';
+        mnState.errorMsg = '';
+        mnState.offlineFallbackOffered = false;
         syncInputSignature();
         renderMnemonicBody();
       });
