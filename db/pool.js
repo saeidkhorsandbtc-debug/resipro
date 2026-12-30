@@ -181,7 +181,8 @@ async function ensureBackend() {
         max: maxPool,
         idleTimeoutMillis: 30000,
         connectionTimeoutMillis: 8000,
-        statement_timeout: 30000
+        statement_timeout: 30000,
+        query_timeout: 30000
       });
       candidate.on('error', (err) => {
         console.error('PostgreSQL unexpected idle client error:', err.message);

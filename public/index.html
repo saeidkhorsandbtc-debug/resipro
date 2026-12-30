@@ -7,8 +7,20 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="رزیدنت‌پرو ۵۴" />
+  <meta name="description" content="درسنامه‌های بالینی، بانک تست دوره ۵۴، مرور هوشمند FSRS و شبیه‌ساز کشوری آزمون دستیاری پزشکی" />
+  <meta property="og:type" content="website" />
+  <meta property="og:locale" content="fa_IR" />
+  <meta property="og:title" content="رزیدنت‌پرو ۵۴ | دستیار هوشمند آزمون دستیاری پزشکی" />
+  <meta property="og:description" content="درسنامه‌های بالینی، بانک تست دوره ۵۴، مرور هوشمند FSRS و شبیه‌ساز کشوری آزمون دستیاری پزشکی" />
+  <meta property="og:image" content="/icon-512.png" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="رزیدنت‌پرو ۵۴ | دستیار هوشمند آزمون دستیاری پزشکی" />
+  <meta name="twitter:description" content="درسنامه‌های بالینی، بانک تست دوره ۵۴، مرور هوشمند FSRS و شبیه‌ساز کشوری آزمون دستیاری پزشکی" />
+  <meta name="twitter:image" content="/icon-512.png" />
   <title>رزیدنت‌پرو ۵۴ | دستیار هوشمند آزمون دستیاری پزشکی</title>
   <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/favicon.ico" sizes="any" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/icon-192.png" />
   <script src="/boot.js"></script>
@@ -16,6 +28,11 @@
   <link rel="stylesheet" href="/styles.css?v=5.2" />
 </head>
 <body>
+  <noscript>
+    <div style="padding:24px;text-align:center;font-family:Tahoma,sans-serif;direction:rtl;">
+      برای استفاده از رزیدنت‌پرو ۵۴ لطفاً جاوااسکریپت (JavaScript) مرورگر خود را فعال کنید.
+    </div>
+  </noscript>
   <canvas id="confettiCanvas" aria-hidden="true"></canvas>
 
   <div id="splashScreen" class="splash-screen">
@@ -119,9 +136,9 @@
       <div class="sidebar-footer">
         <div class="sidebar-theme-label">حالت نمایش مطالعه</div>
         <div class="theme-seg-control" role="radiogroup" aria-label="انتخاب تم نمایش">
-          <button type="button" class="theme-seg-btn active" data-set-theme="light">روشن</button>
-          <button type="button" class="theme-seg-btn" data-set-theme="paper">کاغذی</button>
-          <button type="button" class="theme-seg-btn" data-set-theme="dark">شبانه</button>
+          <button type="button" role="radio" aria-checked="true" class="theme-seg-btn active" data-set-theme="light">روشن</button>
+          <button type="button" role="radio" aria-checked="false" class="theme-seg-btn" data-set-theme="paper">کاغذی</button>
+          <button type="button" role="radio" aria-checked="false" class="theme-seg-btn" data-set-theme="dark">شبانه</button>
         </div>
       </div>
     </aside>
@@ -130,7 +147,7 @@
     <div id="appMainCol" class="app-main-col">
       <header id="topBar" class="top-bar">
         <div class="top-bar-right">
-          <button id="topBackBtn" class="icon-btn ripple-host hidden" aria-label="بازگشت">
+          <button id="topBackBtn" type="button" class="icon-btn ripple-host hidden" aria-label="بازگشت">
             <span class="material-symbols-rounded">arrow_forward</span>
           </button>
           <div id="brandBlock" class="brand-block">
@@ -149,22 +166,22 @@
         </div>
 
         <div class="top-bar-left">
-          <button id="quickMnemonicBtn" class="util-btn mnemonic-trigger-btn" type="button" title="سرواژه‌ساز هوشمند (تبدیل مراحل به رمز یادآور)">
+          <button id="quickMnemonicBtn" class="util-btn mnemonic-trigger-btn" type="button" title="سرواژه‌ساز هوشمند (تبدیل مراحل به رمز یادآور)" aria-label="سرواژه‌ساز هوشمند">
             <span class="med-ico-slot" data-med-icon="mnemonic" data-med-size="18"></span>
             <span class="util-btn-label">سرواژه‌ساز</span>
           </button>
-          <button id="focusModeToggleBtn" class="util-btn hidden" title="حالت مطالعه بدون حواس‌پرتی">
+          <button id="focusModeToggleBtn" type="button" class="util-btn hidden" title="حالت مطالعه بدون حواس‌پرتی" aria-label="تغییر حالت تمرکز مطالعه">
             <span class="med-ico-slot" id="focusModeIcon" data-med-icon="focus" data-med-size="18"></span>
             <span class="util-btn-label">تمرکز</span>
           </button>
-          <button id="installPwaBtn" class="util-btn install-btn hidden" title="نصب نرم‌افزار">
+          <button id="installPwaBtn" type="button" class="util-btn install-btn hidden" title="نصب نرم‌افزار" aria-label="نصب اپلیکیشن">
             <span class="med-ico-slot" data-med-icon="download" data-med-size="18"></span>
             <span class="util-btn-label">نصب اپ</span>
           </button>
-          <button id="quickAdminBtn" class="icon-btn admin-glow hidden" title="پنل فرماندهی ادمین">
+          <button id="quickAdminBtn" type="button" class="icon-btn admin-glow hidden" title="پنل فرماندهی ادمین" aria-label="باز کردن پنل مدیریت">
             <span class="med-ico-slot" data-med-icon="admin" data-med-size="20"></span>
           </button>
-          <button id="themeToggleBtn" class="util-btn theme-quick-btn" title="تغییر حالت مطالعه (روشن / کاغذی / شبانه)">
+          <button id="themeToggleBtn" type="button" class="util-btn theme-quick-btn" title="تغییر حالت مطالعه (روشن / کاغذی / شبانه)" aria-label="تغییر حالت نمایش مطالعه">
             <span class="med-ico-slot" id="themeIcon" data-med-icon="theme-light" data-med-size="18"></span>
             <span class="util-btn-label" id="themeLabel">روشن</span>
           </button>
@@ -192,23 +209,23 @@
       </main>
 
       <nav id="bottomNav" class="bottom-nav" aria-label="منوی اصلی">
-        <button class="nav-item active ripple-host" data-tab="home">
+        <button type="button" class="nav-item active ripple-host" data-tab="home">
           <span class="nav-pill"><span class="med-ico-slot" data-med-icon="home" data-med-size="21"></span></span>
           <span class="nav-label">خانه</span>
         </button>
-        <button class="nav-item ripple-host" data-tab="lessons">
+        <button type="button" class="nav-item ripple-host" data-tab="lessons">
           <span class="nav-pill"><span class="med-ico-slot" data-med-icon="lessons" data-med-size="21"></span></span>
           <span class="nav-label">درسنامه</span>
         </button>
-        <button class="nav-item ripple-host" data-tab="quiz-hub">
+        <button type="button" class="nav-item ripple-host" data-tab="quiz-hub">
           <span class="nav-pill"><span class="med-ico-slot" data-med-icon="quiz" data-med-size="21"></span></span>
           <span class="nav-label">تست و آزمون</span>
         </button>
-        <button class="nav-item ripple-host" data-tab="analytics">
+        <button type="button" class="nav-item ripple-host" data-tab="analytics">
           <span class="nav-pill"><span class="med-ico-slot" data-med-icon="analytics" data-med-size="21"></span></span>
           <span class="nav-label">مرور و آمار</span>
         </button>
-        <button class="nav-item ripple-host" data-tab="profile">
+        <button type="button" class="nav-item ripple-host" data-tab="profile">
           <span class="nav-pill"><span class="med-ico-slot" data-med-icon="profile" data-med-size="21"></span></span>
           <span class="nav-label">حساب من</span>
         </button>
@@ -217,11 +234,11 @@
   </div>
 
   <div id="sheetOverlay" class="sheet-overlay hidden" aria-hidden="true">
-    <div id="bottomSheet" class="bottom-sheet" role="dialog" aria-modal="true">
+    <div id="bottomSheet" class="bottom-sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
       <div class="sheet-handle-bar"><span></span></div>
       <div class="sheet-header">
         <h3 id="sheetTitle">عنوان</h3>
-        <button id="sheetCloseBtn" class="icon-btn small ripple-host" aria-label="بستن">
+        <button id="sheetCloseBtn" type="button" class="icon-btn small ripple-host" aria-label="بستن">
           <span class="material-symbols-rounded">close</span>
         </button>
       </div>
@@ -234,7 +251,7 @@
     <span>حالت آفلاین فعال است — از نسخه ذخیره‌شده استفاده می‌شود</span>
   </div>
 
-  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+  <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
   <script src="/icons.js?v=5.0"></script>
   <script src="/syllabus-engine.js?v=4.9"></script>

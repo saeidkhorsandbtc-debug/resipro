@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
-const { withTransaction } = require('./pool');
+const { query, withTransaction } = require('./pool');
 const {
   computeStemHash,
   DEFAULT_META,
@@ -189,13 +189,22 @@ CREATE TABLE IF NOT EXISTS admin_codes (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Note: updated_at columns across tables are explicitly set by application SQL writes.
 CREATE TABLE IF NOT EXISTS coupons (
   code TEXT PRIMARY KEY,
   percent INT NOT NULL CHECK (percent BETWEEN 1 AND 100),
   label TEXT NOT NULL,
   active BOOLEAN NOT NULL DEFAULT TRUE,
+  max_uses INT,
+  used_count INT NOT NULL DEFAULT 0,
+  expires_at TIMESTAMPTZ,
+  per_user_limit INT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE coupons ADD COLUMN IF NOT EXISTS max_uses INT;
+ALTER TABLE coupons ADD COLUMN IF NOT EXISTS used_count INT NOT NULL DEFAULT 0;
+ALTER TABLE coupons ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE coupons ADD COLUMN IF NOT EXISTS per_user_limit INT;
 
 CREATE TABLE IF NOT EXISTS payments (
   id TEXT PRIMARY KEY,
@@ -337,8 +346,31 @@ BEGIN
     ALTER TABLE admin_codes ADD CONSTRAINT chk_admin_codes_uses CHECK (max_uses >= 0 AND used_count >= 0) NOT VALID;
   END IF;
 
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_coupons_uses') THEN
+    ALTER TABLE coupons ADD CONSTRAINT chk_coupons_uses CHECK (used_count >= 0 AND (max_uses IS NULL OR max_uses >= 0) AND (per_user_limit IS NULL OR per_user_limit >= 1)) NOT VALID;
+  END IF;
+
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_payments_amounts') THEN
     ALTER TABLE payments ADD CONSTRAINT chk_payments_amounts CHECK (days > 0 AND original_price >= 0 AND amount_toman >= 0 AND discount_percent BETWEEN 0 AND 100) NOT VALID;
+  END IF;
+END $$;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_admin_codes_code_upper_unique') THEN
+    BEGIN
+      CREATE UNIQUE INDEX idx_admin_codes_code_upper_unique ON admin_codes (UPPER(code));
+    EXCEPTION WHEN unique_violation THEN
+      RAISE NOTICE 'Skipped idx_admin_codes_code_upper_unique due to existing mixed-case duplicate codes';
+    END;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_coupons_code_upper_unique') THEN
+    BEGIN
+      CREATE UNIQUE INDEX idx_coupons_code_upper_unique ON coupons (UPPER(code));
+    EXCEPTION WHEN unique_violation THEN
+      RAISE NOTICE 'Skipped idx_coupons_code_upper_unique due to existing mixed-case duplicate codes';
+    END;
   END IF;
 END $$;
 `;
@@ -348,6 +380,20 @@ function getTehranDateString() {
 }
 
 async function initDatabase() {
+  // Precompute optional password hashes asynchronously outside the DB transaction
+  const adminPhone = String(process.env.ADMIN_PHONES || '').split(',')[0].trim();
+  const adminPass = String(process.env.ADMIN_DEFAULT_PASSWORD || '').trim();
+  const adminHashPromise = adminPhone && adminPass ? bcrypt.hash(adminPass, 10) : null;
+
+  const enableDemo = String(process.env.ENABLE_DEMO_ACCOUNTS || '').trim().toLowerCase() === 'true';
+  const demoPass = String(process.env.DEMO_USER_PASSWORD || '').trim();
+  const demoHashPromise = enableDemo && demoPass ? bcrypt.hash(demoPass, 10) : null;
+
+  const [adminHash, demoHash] = await Promise.all([
+    adminHashPromise || Promise.resolve(null),
+    demoHashPromise || Promise.resolve(null)
+  ]);
+
   await withTransaction(async (client) => {
     await client.query(SCHEMA_SQL);
 
@@ -382,9 +428,10 @@ async function initDatabase() {
       );
     }
 
-    // 4. Initial Lessons (only if table is empty)
+    // 4. Initial Lessons (only on first bootstrap; never re-seed after admin intentionally empties table)
+    const { rows: lessonSeedFlagRows } = await client.query(`SELECT value FROM app_meta WHERE key = 'lessons_seeded'`);
     const { rows: lessonCountRows } = await client.query('SELECT COUNT(*)::int AS cnt FROM lessons');
-    if (lessonCountRows[0].cnt === 0) {
+    if (lessonSeedFlagRows.length === 0 && lessonCountRows[0].cnt === 0) {
       for (const l of LESSONS) {
         await client.query(
           `INSERT INTO lessons (id, subject_id, subtopic, title, read_minutes, cycle54_update, is_vip, reference, summary, first_step, best_treatment, pearls, trap, ddx_table, linked_question_ids)
@@ -398,6 +445,13 @@ async function initDatabase() {
           ]
         );
       }
+      await client.query(
+        `INSERT INTO app_meta (key, value) VALUES ('lessons_seeded', 'true'::jsonb) ON CONFLICT (key) DO NOTHING`
+      );
+    } else if (lessonSeedFlagRows.length === 0 && lessonCountRows[0].cnt > 0) {
+      await client.query(
+        `INSERT INTO app_meta (key, value) VALUES ('lessons_seeded', 'true'::jsonb) ON CONFLICT (key) DO NOTHING`
+      );
     }
 
     // 5. Initial Questions (only on first bootstrap; never re-seed after admin intentionally empties bank)
@@ -430,26 +484,23 @@ async function initDatabase() {
     const { rows: adminCountRows } = await client.query(`SELECT COUNT(*)::int AS cnt FROM users WHERE role = 'admin'`);
     const today = getTehranDateString();
     if (adminCountRows[0].cnt === 0) {
-      const adminPhone = String(process.env.ADMIN_PHONES || '').split(',')[0].trim();
-      const adminPass = String(process.env.ADMIN_DEFAULT_PASSWORD || '').trim();
-      if (adminPhone && adminPass) {
-        const hash = bcrypt.hashSync(adminPass, 10);
-        await client.query(
+      if (adminPhone && adminHash) {
+        const insertRes = await client.query(
           `INSERT INTO users (id, name, phone, password_hash, role, vip_until, streak, last_active_date, xp)
            VALUES ('u-admin-1', 'مدیر سیستم', $1, $2, 'admin', NOW() + INTERVAL '365 days', 1, $3, 0)
            ON CONFLICT (phone) DO NOTHING`,
-          [adminPhone, hash, today]
+          [adminPhone, adminHash, today]
         );
+        if (insertRes.rowCount === 0) {
+          console.warn(`⚠️ Initial admin seed skipped: phone ${adminPhone} already exists in users table (not automatically promoted).`);
+        }
       } else {
         console.warn('ℹ️ No initial admin account seeded. Set ADMIN_PHONES + ADMIN_DEFAULT_PASSWORD or ADMIN_MASTER_CODE in environment variables.');
       }
     }
 
     // 7. Optional Demo User (strictly opt-in via ENABLE_DEMO_ACCOUNTS=true and DEMO_USER_PASSWORD)
-    const enableDemo = String(process.env.ENABLE_DEMO_ACCOUNTS || '').trim().toLowerCase() === 'true';
-    const demoPass = String(process.env.DEMO_USER_PASSWORD || '').trim();
-    if (enableDemo && demoPass) {
-      const demoHash = bcrypt.hashSync(demoPass, 10);
+    if (demoHash) {
       await client.query(
         `INSERT INTO users (id, name, phone, password_hash, role, vip_until, streak, last_active_date, xp)
          VALUES ('u-demo-1', 'دکتر سارا احمدی (تست)', '09121111111', $1, 'user', NULL, 3, $2, 120)
@@ -469,33 +520,62 @@ async function initDatabase() {
       );
     }
 
-    // 9. Default Coupons (if table is empty)
+    // 9. Default Coupons (only on first bootstrap; never re-seed after admin intentionally empties table)
+    const { rows: couponSeedFlagRows } = await client.query(`SELECT value FROM app_meta WHERE key = 'coupons_seeded'`);
     const { rows: couponCnt } = await client.query('SELECT COUNT(*)::int AS cnt FROM coupons');
-    if (couponCnt[0].cnt === 0) {
+    if (couponSeedFlagRows.length === 0 && couponCnt[0].cnt === 0) {
       for (const c of DEFAULT_COUPONS) {
         await client.query(
           `INSERT INTO coupons (code, percent, label, active) VALUES ($1,$2,$3,TRUE) ON CONFLICT (code) DO NOTHING`,
           [c.code, c.percent, c.label]
         );
       }
+      await client.query(
+        `INSERT INTO app_meta (key, value) VALUES ('coupons_seeded', 'true'::jsonb) ON CONFLICT (key) DO NOTHING`
+      );
+    } else if (couponSeedFlagRows.length === 0 && couponCnt[0].cnt > 0) {
+      await client.query(
+        `INSERT INTO app_meta (key, value) VALUES ('coupons_seeded', 'true'::jsonb) ON CONFLICT (key) DO NOTHING`
+      );
     }
-    // 10. Non-Destructive Cycle 54 Taxonomy Migration (idempotent; preserves all legacy records)
-    await migrateTaxonomyData(client);
   });
+
+  // 10. Non-Destructive Cycle 54 Taxonomy Migration (outside DDL tx to avoid holding locks on cold start)
+  await migrateTaxonomyData();
   console.log('✅ PostgreSQL schema initialized and verified.');
 }
 
-async function migrateTaxonomyData(client) {
-  const { rows: migFlag } = await client.query(`SELECT value FROM app_meta WHERE key = 'taxonomy_cycle54_migrated_v1'`);
+async function applyUpdatesInChunks(updates, executor, chunkSize = 100) {
+  if (updates.length === 0) return;
+  if (executor) {
+    for (const u of updates) {
+      await executor.query(u.sql, u.params);
+    }
+    return;
+  }
+  for (let i = 0; i < updates.length; i += chunkSize) {
+    const chunk = updates.slice(i, i + chunkSize);
+    await withTransaction(async (tx) => {
+      for (const u of chunk) {
+        await tx.query(u.sql, u.params);
+      }
+    });
+  }
+}
+
+async function migrateTaxonomyData(client = null) {
+  const exec = client ? (text, params) => client.query(text, params) : query;
+  const { rows: migFlag } = await exec(`SELECT value FROM app_meta WHERE key = 'taxonomy_cycle54_migrated_v1'`);
   if (migFlag.length > 0) return { skipped: true };
 
   const syllabusIndex = getServerSyllabusIndex();
+  const updates = [];
   let migratedQuestions = 0;
   let migratedLessons = 0;
   let migratedCapsules = 0;
 
   // 1) سوالات قدیمی با concept_ids خالی
-  const qRes = await client.query(`
+  const qRes = await exec(`
     SELECT id, subject_id, subtopic, stem, options, explanation, reference, concept_ids, review_status
     FROM questions
     WHERE jsonb_array_length(concept_ids) = 0
@@ -509,17 +589,17 @@ async function migrateTaxonomyData(client) {
       explanation: q.explanation,
       reference: q.reference
     });
-    await client.query(
-      `UPDATE questions
-       SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3
-       WHERE id = $4`,
-      [JSON.stringify(tagged.concept_ids), tagged.mapping_confidence, tagged.review_status, q.id]
-    );
+    updates.push({
+      sql: `UPDATE questions
+            SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3
+            WHERE id = $4`,
+      params: [JSON.stringify(tagged.concept_ids), tagged.mapping_confidence, tagged.review_status, q.id]
+    });
     migratedQuestions += 1;
   }
 
   // 2) درسنامه‌های قدیمی با concept_ids خالی
-  const lRes = await client.query(`
+  const lRes = await exec(`
     SELECT id, subject_id, subtopic, title, summary, first_step, best_treatment, reference, concept_ids
     FROM lessons
     WHERE jsonb_array_length(concept_ids) = 0
@@ -532,17 +612,17 @@ async function migrateTaxonomyData(client) {
       summary: `${l.summary || ''} ${l.first_step || ''} ${l.best_treatment || ''}`,
       reference: l.reference
     });
-    await client.query(
-      `UPDATE lessons
-       SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3
-       WHERE id = $4`,
-      [JSON.stringify(tagged.concept_ids), tagged.mapping_confidence, tagged.review_status, l.id]
-    );
+    updates.push({
+      sql: `UPDATE lessons
+            SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3
+            WHERE id = $4`,
+      params: [JSON.stringify(tagged.concept_ids), tagged.mapping_confidence, tagged.review_status, l.id]
+    });
     migratedLessons += 1;
   }
 
   // 3) کپسول‌های مطالعاتی قدیمی با concept_ids خالی
-  const cRes = await client.query(`
+  const cRes = await exec(`
     SELECT id, concept_id, subject_id, micro_topic, title, summary, reference, concept_ids
     FROM study_capsules
     WHERE jsonb_array_length(concept_ids) = 0
@@ -558,17 +638,19 @@ async function migrateTaxonomyData(client) {
         ? [String(c.concept_id).toUpperCase()]
         : []
     });
-    await client.query(
-      `UPDATE study_capsules
-       SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3
-       WHERE id = $4`,
-      [JSON.stringify(tagged.concept_ids), tagged.mapping_confidence, tagged.review_status, c.id]
-    );
+    updates.push({
+      sql: `UPDATE study_capsules
+            SET concept_ids = $1::jsonb, mapping_confidence = $2, review_status = $3
+            WHERE id = $4`,
+      params: [JSON.stringify(tagged.concept_ids), tagged.mapping_confidence, tagged.review_status, c.id]
+    });
     migratedCapsules += 1;
   }
 
+  await applyUpdatesInChunks(updates, client);
+
   // 4) همگام‌سازی غیرمخرب پیشرفت کاربر از user_question_progress به user_concept_progress
-  const progRes = await client.query(`
+  const progRes = await exec(`
     SELECT p.user_id, p.is_correct, p.answered_at, q.concept_ids
     FROM user_question_progress p
     JOIN questions q ON q.id = p.question_id
@@ -586,24 +668,26 @@ async function migrateTaxonomyData(client) {
       agg.set(key, cur);
     }
   }
+  const progUpdates = [];
   for (const entry of agg.values()) {
     const masteryPct = entry.attempts > 0 ? Math.round((entry.correct / entry.attempts) * 100) : 0;
-    await client.query(
-      `INSERT INTO user_concept_progress (user_id, concept_id, attempts, correct_count, mastery_pct, last_practiced_at)
-       VALUES ($1, $2, $3, $4, $5, NOW())
-       ON CONFLICT (user_id, concept_id) DO UPDATE SET
-         attempts = GREATEST(user_concept_progress.attempts, EXCLUDED.attempts),
-         correct_count = GREATEST(user_concept_progress.correct_count, EXCLUDED.correct_count),
-         mastery_pct = CASE
-           WHEN GREATEST(user_concept_progress.attempts, EXCLUDED.attempts) > 0
-             THEN LEAST(100, ROUND((GREATEST(user_concept_progress.correct_count, EXCLUDED.correct_count)::numeric / GREATEST(user_concept_progress.attempts, EXCLUDED.attempts)) * 100)::smallint)
-           ELSE 0
-         END`,
-      [entry.userId, entry.conceptId, entry.attempts, entry.correct, masteryPct]
-    );
+    progUpdates.push({
+      sql: `INSERT INTO user_concept_progress (user_id, concept_id, attempts, correct_count, mastery_pct, last_practiced_at)
+            VALUES ($1, $2, $3, $4, $5, NOW())
+            ON CONFLICT (user_id, concept_id) DO UPDATE SET
+              attempts = GREATEST(user_concept_progress.attempts, EXCLUDED.attempts),
+              correct_count = GREATEST(user_concept_progress.correct_count, EXCLUDED.correct_count),
+              mastery_pct = CASE
+                WHEN GREATEST(user_concept_progress.attempts, EXCLUDED.attempts) > 0
+                  THEN LEAST(100, ROUND((GREATEST(user_concept_progress.correct_count, EXCLUDED.correct_count)::numeric / GREATEST(user_concept_progress.attempts, EXCLUDED.attempts)) * 100)::smallint)
+                ELSE 0
+              END`,
+      params: [entry.userId, entry.conceptId, entry.attempts, entry.correct, masteryPct]
+    });
   }
+  await applyUpdatesInChunks(progUpdates, client);
 
-  await client.query(
+  await exec(
     `INSERT INTO app_meta (key, value) VALUES ('taxonomy_cycle54_migrated_v1', $1::jsonb) ON CONFLICT (key) DO NOTHING`,
     [JSON.stringify({
       migratedAt: new Date().toISOString(),

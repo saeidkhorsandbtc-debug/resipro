@@ -75,6 +75,35 @@ test('embedded PGlite initializes schema, seeds data, and supports Postgres quer
   // Re-running initDatabase must remain idempotent with constraints/indexes in place
   await initDatabase();
 
+  // Verify new additive coupon columns & case-insensitive unique indexes
+  await query(
+    `INSERT INTO coupons (code, percent, label, max_uses, used_count, expires_at, per_user_limit)
+     VALUES ('TEST10', 10, 'Test', 5, 0, NULL, 1)`
+  );
+  await assert.rejects(
+    () => query(`INSERT INTO coupons (code, percent, label) VALUES ('test10', 10, 'Dup')`),
+    /duplicate key|unique/i
+  );
+  await assert.rejects(
+    () => query(`INSERT INTO coupons (code, percent, label, per_user_limit) VALUES ('BADPER', 10, 'Bad', 0)`),
+    /chk_coupons_uses|check constraint/i
+  );
+
+  await query(`INSERT INTO admin_codes (code, label, max_uses) VALUES ('ADMKEY1', 'Admin test', 1)`);
+  await assert.rejects(
+    () => query(`INSERT INTO admin_codes (code, label, max_uses) VALUES ('admkey1', 'Admin dup', 1)`),
+    /duplicate key|unique/i
+  );
+
+  // Deleting all lessons & coupons should NOT trigger re-seed on subsequent initDatabase()
+  await query('DELETE FROM lessons');
+  await query('DELETE FROM coupons');
+  await initDatabase();
+  const afterLessons = await query('SELECT COUNT(*)::int AS cnt FROM lessons');
+  const afterCoupons = await query('SELECT COUNT(*)::int AS cnt FROM coupons');
+  assert.equal(afterLessons.rows[0].cnt, 0, 'lessons should not re-seed once lessons_seeded flag is set');
+  assert.equal(afterCoupons.rows[0].cnt, 0, 'coupons should not re-seed once coupons_seeded flag is set');
+
   await withTransaction(async (client) => {
     const res = await client.query('SELECT 1 AS ok');
     assert.equal(res.rows[0].ok, 1);

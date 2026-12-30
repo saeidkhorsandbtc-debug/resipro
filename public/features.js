@@ -97,17 +97,34 @@ function trackStudyTimeSilent(subjectId, seconds = 60) {
 }
 
 // ================= بخش‌بندی پاسخنامه برای هایلایت دبل‌تپ =================
+let _sentenceSplitRegex = null;
+try {
+  _sentenceSplitRegex = new RegExp('(?<=[.!؟؛])\\s+(?=\\S)');
+} catch {
+  _sentenceSplitRegex = null;
+}
+
 function splitExplanationForUi(text) {
   const clean = String(text || '').trim();
   if (!clean) return [];
-  const raw = clean
-    .split(/(?<=[.!؟؛])\s+(?=\S)/)
+  const raw = (_sentenceSplitRegex
+    ? clean.split(_sentenceSplitRegex)
+    : (clean.match(/[^.!؟؛]+[.!؟؛]*/g) || [clean])
+  )
     .map(s => s.trim())
     .filter(Boolean);
   if (raw.length <= 1 && clean.length > 140 && clean.includes('؛')) {
     return clean.split('؛').map((s, i, arr) => (i < arr.length - 1 ? s.trim() + '؛' : s.trim())).filter(Boolean);
   }
   return raw.length ? raw : [clean];
+}
+
+function safeCssColor(color, fallback = 'var(--accent)') {
+  const val = String(color || '').trim();
+  if (/^#[0-9a-fA-F]{3,8}$/.test(val)) return val;
+  if (/^var\(--[a-zA-Z0-9_-]+\)$/.test(val)) return val;
+  if (/^(?:rgb|hsl)a?\(\s*[\d.\s,%]+\)$/.test(val)) return val;
+  return fallback;
 }
 
 const HIGHLIGHT_PALETTE = [
@@ -515,7 +532,7 @@ async function renderMindmapsView() {
           <div class="mm-branch">
             <div class="mm-branch-head">
               <span style="display:flex;align-items:center;gap:8px;">
-                <span class="mm-branch-dot" style="background:${esc(b.color)};"></span>
+                <span class="mm-branch-dot" style="background:${safeCssColor(b.color)};"></span>
                 <span>${esc(b.title)}</span>
               </span>
               <span style="font-size:0.7rem;color:var(--text-muted);">${faNum(b.nodes.length)} گره</span>
@@ -613,7 +630,7 @@ async function renderMindmapsView() {
     <div class="chip-scroll">
       <button class="filter-chip ${featureState.mmSubjectFilter === 'all' ? 'active' : ''}" data-mm-sub="all">همه (${faNum(list.length)})</button>
       ${state.subjects.filter(s => usedSubIds.has(s.id)).map(s => `
-        <button class="filter-chip ${featureState.mmSubjectFilter === s.id ? 'active' : ''}" data-mm-sub="${s.id}">${esc(s.name)}</button>
+        <button class="filter-chip ${featureState.mmSubjectFilter === s.id ? 'active' : ''}" data-mm-sub="${esc(s.id)}">${esc(s.name)}</button>
       `).join('')}
     </div>
 
@@ -989,7 +1006,7 @@ async function renderCapsulesView() {
     <div class="chip-scroll">
       <button class="filter-chip ${featureState.capSubjectFilter === 'all' ? 'active' : ''}" data-cap-sub="all">همه کپسول‌ها (${faNum(list.length)})</button>
       ${state.subjects.filter(s => usedSubIds.has(s.id)).map(s => `
-        <button class="filter-chip ${featureState.capSubjectFilter === s.id ? 'active' : ''}" data-cap-sub="${s.id}">${esc(s.name)}</button>
+        <button class="filter-chip ${featureState.capSubjectFilter === s.id ? 'active' : ''}" data-cap-sub="${esc(s.id)}">${esc(s.name)}</button>
       `).join('')}
     </div>
 
@@ -1099,7 +1116,7 @@ function renderSmartExamBuilderSheetContent() {
       <div class="form-label" style="margin-bottom:7px;">دروس مورد نظر را انتخاب کنید (خالی = همه دروس):</div>
       <div class="pick-grid">
         ${activeSubjects.map(s => `
-          <button type="button" class="pick-chip ${b.subjectIds.includes(s.id) ? 'selected' : ''}" data-bsub="${s.id}">
+          <button type="button" class="pick-chip ${b.subjectIds.includes(s.id) ? 'selected' : ''}" data-bsub="${esc(s.id)}">
             ${esc(s.name)} (${faNum(s.availableQuestions)})
           </button>
         `).join('')}
@@ -1218,9 +1235,26 @@ function renderSmartExamBuilderSheetContent() {
 // ================= ۵. برنامه هوشمند آزمون‌های تالیفی (۲۱ مرحله دستیاری + ۱۶ مرحله پره‌انترنی) =================
 async function renderExamStagesView() {
   const el = $('#view-exam-stages');
+  if (!el) return;
+  if (!featureState.catalogLoaded) {
+    el.innerHTML = typeof renderSkeletonGrid === 'function'
+      ? renderSkeletonGrid(4)
+      : `<div class="empty-state"><span class="material-symbols-rounded">sync</span><p>در حال بارگذاری آزمون‌های مرحله‌ای...</p></div>`;
+  }
   await loadFeaturesCatalog();
   const track = featureState.stageTrack;
   const stages = featureState.examStages?.[track] || [];
+  if (!featureState.catalogLoaded && stages.length === 0) {
+    el.innerHTML = `
+      <div class="empty-state">
+        <span class="material-symbols-rounded">error_outline</span>
+        <p>خطا در دریافت برنامه آزمون‌های مرحله‌ای. اتصال اینترنت را بررسی کرده و دوباره تلاش کنید.</p>
+        <button type="button" class="btn btn-primary" style="margin-top:12px;" id="stRetryBtn">تلاش مجدد</button>
+      </div>
+    `;
+    $('#stRetryBtn', el)?.addEventListener('click', renderExamStagesView);
+    return;
+  }
   const completedCount = stages.filter(s => s.attempts > 0).length;
 
   el.innerHTML = `
@@ -1317,7 +1351,7 @@ async function renderSmartReviewView() {
     // fallback مهمان
     const g = state.guestProgress || {};
     const wrongIds = Object.entries(g.answers || {}).filter(([, v]) => !v.isCorrect).map(([id]) => id);
-    boxes.wrong = wrongIds.map(id => ({ id, subjectId: 'internal', subtopic: 'تمرین مهمان', year: 'دوره ۵۴', stemPreview: `سوال ${id}` }));
+    boxes.wrong = wrongIds.map(id => ({ id, subjectId: 'general', subtopic: 'تمرین مهمان', year: 'دوره ۵۴', stemPreview: `سوال ${id}` }));
     boxes.fsrs = [...boxes.wrong];
   }
   featureState.reviewBoxes = boxes;
@@ -1374,7 +1408,7 @@ async function renderSmartReviewView() {
         return `
           <div class="lesson-card" data-rev-qid="${esc(item.id)}" style="padding:12px;">
             <div style="font-size:0.72rem;color:var(--text-muted);margin-bottom:4px;">
-              ${esc(sub?.name || item.subjectId)} · ${esc(item.subtopic || '')} · ${esc(item.year || '')} ${item.hasNote ? '· 📝 یادداشت‌دار' : ''}
+              ${esc(sub?.name || (item.subjectId === 'general' ? 'سایر دروس' : item.subjectId))} · ${esc(item.subtopic || '')} · ${esc(item.year || '')} ${item.hasNote ? '· 📝 یادداشت‌دار' : ''}
             </div>
             <div style="font-size:0.82rem;line-height:1.65;">${esc(item.stemPreview)}</div>
           </div>
@@ -1434,12 +1468,12 @@ async function renderBookmarksView() {
       const g = state.guestProgress || {};
       if (featureState.bookmarksTab === 'bookmarks') {
         items = (g.bookmarks || []).map(id => ({
-          id, subjectId: 'internal', subtopic: 'نشان‌شده در حالت مهمان', year: 'دوره ۵۴',
+          id, subjectId: 'general', subtopic: 'نشان‌شده در حالت مهمان', year: 'دوره ۵۴',
           stemPreview: `سوال نشان‌شده (${id})`, personalNote: g.notes?.[id] || '', highlightCount: (g.expHighlights?.[id] || []).length
         }));
       } else {
         items = Object.entries(g.notes || {}).map(([id, note]) => ({
-          id, subjectId: 'internal', subtopic: 'یادداشت مهمان', year: 'دوره ۵۴',
+          id, subjectId: 'general', subtopic: 'یادداشت مهمان', year: 'دوره ۵۴',
           stemPreview: `سوال یادداشت‌دار (${id})`, personalNote: note, highlightCount: (g.expHighlights?.[id] || []).length
         }));
       }
@@ -1487,7 +1521,7 @@ async function renderBookmarksView() {
     // گروه‌بندی هوشمند بر اساس درس -> مبحث
     const groups = new Map();
     for (const item of filtered) {
-      const subName = state.subjects.find(s => s.id === item.subjectId)?.name || item.subjectId;
+      const subName = state.subjects.find(s => s.id === item.subjectId)?.name || (item.subjectId === 'general' ? 'سایر دروس' : item.subjectId);
       const gKey = `${item.subjectId}::${item.subtopic}`;
       if (!groups.has(gKey)) {
         groups.set(gKey, { key: gKey, subjectId: item.subjectId, subjectName: subName, subtopic: item.subtopic, items: [] });
@@ -1680,12 +1714,15 @@ async function renderDailyReportView() {
       ${last7.length ? `
         <div class="bar-chart-row tabular-nums">
           ${last7.map(d => {
-            const hPct = Math.max(8, Math.round((d.testsCount / maxTests) * 100));
+            const tests = Number(d.testsCount || 0);
+            const hStyle = tests > 0
+              ? `height:${Math.max(4, Math.round((tests / maxTests) * 100))}%;`
+              : 'height:2px;min-height:2px;opacity:0.35;';
             const shortDate = String(d.date || '').slice(5);
             return `
               <div class="bar-col">
-                <span class="bar-val">${faNum(d.testsCount)}</span>
-                <div class="bar-fill" style="height:${hPct}%;"></div>
+                <span class="bar-val">${faNum(tests)}</span>
+                <div class="bar-fill" style="${hStyle}"></div>
                 <span class="bar-lbl">${esc(shortDate)}</span>
               </div>
             `;
@@ -1746,6 +1783,14 @@ async function renderStudyAssistantView() {
     res = await api('/api/analytics/assistant');
   } catch (err) {
     showToast(err.message, 'error');
+    el.innerHTML = `
+      <div class="empty-state">
+        <span class="material-symbols-rounded">error_outline</span>
+        <p>${esc(err.message || 'خطا در دریافت گزارش دستیار مطالعه هوشمند.')}</p>
+        <button type="button" class="btn btn-primary" style="margin-top:12px;" id="astRetryBtn">تلاش مجدد</button>
+      </div>
+    `;
+    $('#astRetryBtn', el)?.addEventListener('click', renderStudyAssistantView);
     return;
   }
   const rep = res.report;
@@ -1762,14 +1807,14 @@ async function renderStudyAssistantView() {
     dim_speed: 'سرعت تست'
   };
   const radarDims = (rep.coreDimensions || []).slice(0, 6);
-  const cx = 150, cy = 116, maxR = 68;
+  const cx = 190, cy = 122, maxR = 68;
   const pts = radarDims.map((d, i) => {
     const angle = (-Math.PI / 2) + (i * 2 * Math.PI) / radarDims.length;
     const cosA = Math.cos(angle);
     const sinA = Math.sin(angle);
     const r = Math.max(10, (Math.min(100, d.value || 0) / 100) * maxR);
-    const labelDistX = Math.abs(cosA) > 0.3 ? maxR + 14 : 0;
-    const labelDistY = Math.abs(sinA) > 0.8 ? maxR + 18 : maxR + 10;
+    const labelDistX = Math.abs(cosA) > 0.3 ? maxR + 18 : 0;
+    const labelDistY = Math.abs(sinA) > 0.8 ? maxR + 20 : maxR + 10;
     const anchor = cosA > 0.25 ? 'start' : cosA < -0.25 ? 'end' : 'middle';
     return {
       x: cx + r * cosA,
@@ -1819,7 +1864,7 @@ async function renderStudyAssistantView() {
             <strong style="font-size:0.88rem;">چارت راداری پروفایل آزمونی</strong>
             <span style="font-size:0.7rem;color:var(--text-muted);">مقیاس ۰ تا ۱۰۰٪</span>
           </div>
-          <svg viewBox="0 0 300 232" direction="ltr" style="width:100%;max-width:360px;height:auto;overflow:visible;" role="img" aria-label="نمودار راداری ۶ شاخص اصلی آمادگی آزمون">
+          <svg viewBox="0 0 380 248" direction="ltr" style="width:100%;max-width:400px;height:auto;" role="img" aria-label="نمودار راداری ۶ شاخص اصلی آمادگی آزمون">
             <circle cx="${cx}" cy="${cy}" r="${maxR}" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1" />
             <circle cx="${cx}" cy="${cy}" r="${(maxR * 0.66).toFixed(1)}" fill="none" stroke="var(--border-subtle)" stroke-dasharray="3 3" stroke-width="1" />
             <circle cx="${cx}" cy="${cy}" r="${(maxR * 0.33).toFixed(1)}" fill="none" stroke="var(--border-subtle)" stroke-dasharray="3 3" stroke-width="1" />
@@ -1958,6 +2003,7 @@ const aiGenState = {
   status: null,
   result: null,
   answers: {},
+  revealed: {},
   selectedToSave: new Set(),
   saving: false,
   // Study Capsule AI Studio state
@@ -2037,7 +2083,7 @@ function renderStudyCapsuleStudioContent(el, st, isAdmin) {
         </div>
         <div class="form-group" style="margin:0;">
           <label class="form-label">۲. شناسه یکتای مفهوم (concept_id)</label>
-          <input type="text" dir="ltr" class="form-input" id="capGenConceptInput" value="${esc(cf.conceptId)}" placeholder="مثلاً nephro-nephrotic-syndrome" />
+          <input type="text" dir="ltr" class="form-input" id="capGenConceptInput" value="${esc(cf.conceptId)}" placeholder="مثلاً INT-NEPH-001" />
         </div>
       </div>
 
@@ -2290,8 +2336,19 @@ async function renderAiGeneratorView() {
   if (!aiGenState.status) {
     try {
       aiGenState.status = await api('/api/ai/status');
-    } catch {
-      aiGenState.status = { enabled: true, accessAllowed: true, remainingToday: 10, dailyQuota: 10, totalBenchmarks: state.bankStats.totalQuestions };
+    } catch (err) {
+      el.innerHTML = `
+        <div class="empty-state">
+          <span class="material-symbols-rounded">error_outline</span>
+          <p>${esc(err.message || 'خطا در بررسی وضعیت سرویس هوش مصنوعی. اتصال اینترنت را بررسی کنید.')}</p>
+          <button type="button" class="btn btn-primary" style="margin-top:12px;" id="aiStatusRetryBtn">تلاش مجدد</button>
+        </div>
+      `;
+      $('#aiStatusRetryBtn', el)?.addEventListener('click', () => {
+        aiGenState.status = null;
+        renderAiGeneratorView();
+      });
+      return;
     }
   }
 
@@ -2315,6 +2372,7 @@ async function renderAiGeneratorView() {
 
   const optLetters = ['الف', 'ب', 'ج', 'د'];
   const maxCount = isAdmin ? 10 : 5;
+  aiGenState.count = Math.max(1, Math.min(maxCount, Number(aiGenState.count) || 1));
 
   el.innerHTML = `
     <div class="seg-tabs cols-2" style="margin-bottom:12px;">
@@ -2458,7 +2516,9 @@ async function renderAiGeneratorView() {
       <div style="display:grid;gap:12px;">
         ${aiGenState.result.questions.map((q, qIdx) => {
           const picked = aiGenState.answers[qIdx];
+          const wasRevealed = Boolean(aiGenState.revealed?.[qIdx]);
           const answered = picked !== undefined;
+          const showExplanation = answered || wasRevealed;
           const isChecked = aiGenState.selectedToSave.has(qIdx);
           return `
             <div class="reader-box">
@@ -2479,17 +2539,17 @@ async function renderAiGeneratorView() {
                 <span style="font-size:0.72rem;color:var(--text-muted);">${esc(q.reference)}</span>
               </div>
 
-              <div style="font-size:0.9rem;font-weight:700;line-height:1.85;margin-bottom:12px;">${esc(q.stem)}</div>
+              <div class="selectable-text" style="font-size:0.9rem;font-weight:700;line-height:1.85;margin-bottom:12px;">${esc(q.stem)}</div>
 
               <div style="display:grid;gap:8px;margin-bottom:10px;">
                 ${(q.options || []).map((opt, oi) => {
                   let cls = 'option-btn';
-                  if (answered) {
+                  if (showExplanation) {
                     if (oi === q.correctIndex) cls += ' correct';
-                    else if (oi === picked && picked !== q.correctIndex) cls += ' wrong';
+                    else if (answered && oi === picked && picked !== q.correctIndex) cls += ' wrong';
                   }
                   return `
-                    <button type="button" class="${cls}" data-ai-opt="${qIdx}:${oi}" ${answered ? 'disabled' : ''}>
+                    <button type="button" class="${cls}" data-ai-opt="${qIdx}:${oi}" ${showExplanation ? 'disabled' : ''}>
                       <span class="opt-letter">${optLetters[oi] || (oi + 1)}</span>
                       <span class="opt-text">${esc(opt)}</span>
                     </button>
@@ -2497,10 +2557,12 @@ async function renderAiGeneratorView() {
                 }).join('')}
               </div>
 
-              ${answered ? `
-                <div style="padding:12px;border-radius:12px;background:var(--bg-surface-2);border:1px solid var(--border-subtle);display:grid;gap:8px;font-size:0.8rem;line-height:1.8;">
-                  <div style="font-weight:900;color:${picked === q.correctIndex ? 'var(--emerald-text)' : 'var(--rose-text)'};">
-                    ${picked === q.correctIndex ? 'پاسخ صحیح!' : `پاسخ صحیح گزینه ${optLetters[q.correctIndex]} است.`}
+              ${showExplanation ? `
+                <div class="selectable-text" style="padding:12px;border-radius:12px;background:var(--bg-surface-2);border:1px solid var(--border-subtle);display:grid;gap:8px;font-size:0.8rem;line-height:1.8;">
+                  <div style="font-weight:900;color:${wasRevealed && !answered ? 'var(--accent)' : (picked === q.correctIndex ? 'var(--emerald-text)' : 'var(--rose-text)')};">
+                    ${wasRevealed && !answered
+                      ? `پاسخ صحیح گزینه ${optLetters[q.correctIndex]} است (مشاهده پاسخنامه).`
+                      : (picked === q.correctIndex ? 'پاسخ صحیح!' : `پاسخ صحیح گزینه ${optLetters[q.correctIndex]} است.`)}
                   </div>
                   <div style="white-space:pre-line;">${esc(q.explanation)}</div>
                   ${q.trapNote ? `<div style="padding:8px 10px;border-radius:10px;background:var(--rose-soft);color:var(--rose-text);"><strong>تله طراح:</strong> ${esc(q.trapNote)}</div>` : ''}
@@ -2542,7 +2604,7 @@ async function renderAiGeneratorView() {
     renderAiGeneratorView();
   });
   $('#aiGenCountSelect')?.addEventListener('change', (e) => {
-    aiGenState.count = Number(e.target.value) || 3;
+    aiGenState.count = Math.max(1, Math.min(maxCount, Number(e.target.value) || 3));
   });
   $('#aiGenDiffSelect')?.addEventListener('change', (e) => {
     aiGenState.difficulty = e.target.value;
@@ -2556,6 +2618,7 @@ async function renderAiGeneratorView() {
     aiGenState.loading = true;
     aiGenState.result = null;
     aiGenState.answers = {};
+    aiGenState.revealed = {};
     aiGenState.selectedToSave = new Set();
     renderAiGeneratorView();
 
@@ -2592,7 +2655,8 @@ async function renderAiGeneratorView() {
     const qIdx = Number(btn.dataset.aiReveal);
     const q = aiGenState.result?.questions?.[qIdx];
     if (q) {
-      aiGenState.answers[qIdx] = q.correctIndex;
+      if (!aiGenState.revealed) aiGenState.revealed = {};
+      aiGenState.revealed[qIdx] = true;
       renderAiGeneratorView();
     }
   }));
@@ -2645,54 +2709,64 @@ const syllabusState = {
   highlightedConceptId: null
 };
 
+let _syllabusLoadPromise = null;
+
 async function ensureSyllabusLoaded({ refreshStats = false } = {}) {
-  const engine = window.ResiProSyllabus;
-  if (!engine) throw new Error('ماژول درختواره سرفصل بارگذاری نشده است.');
+  if (_syllabusLoadPromise && !refreshStats) return _syllabusLoadPromise;
+  const run = async () => {
+    const engine = window.ResiProSyllabus;
+    if (!engine) throw new Error('ماژول درختواره سرفصل بارگذاری نشده است.');
 
-  if (!syllabusState.index) {
-    let raw = null;
-    try {
-      const res = await fetch(engine.SYLLABUS_ASSET_URL, { cache: 'default' });
-      if (res.ok) {
-        raw = await res.json();
-        try { localStorage.setItem(SYLLABUS_CACHE_KEY, JSON.stringify(raw)); } catch {}
-      }
-    } catch {}
-
-    if (!raw) {
+    if (!syllabusState.index) {
+      let raw = null;
       try {
-        const cached = localStorage.getItem(SYLLABUS_CACHE_KEY);
-        if (cached) raw = JSON.parse(cached);
+        const res = await fetch(engine.SYLLABUS_ASSET_URL, { cache: 'default' });
+        if (res.ok) {
+          raw = await res.json();
+          try { localStorage.setItem(SYLLABUS_CACHE_KEY, JSON.stringify(raw)); } catch {}
+        }
       } catch {}
-    }
 
-    if (!raw) throw new Error('فایل سرفصل دوره ۵۴ در دسترس نیست (آفلاین).');
-    syllabusState.index = engine.createSyllabusIndex(raw);
-    const firstSubj = syllabusState.index.subjects[0];
-    if (firstSubj) {
-      syllabusState.selectedSubjectCode = firstSubj.subject_code;
-      if (firstSubj.chapters[0]) {
-        syllabusState.expandedChapters.add(`${firstSubj.subject_code}::${firstSubj.chapters[0].chapter_code}`);
-      }
-    }
-  }
-
-  if (!syllabusState.stats || refreshStats) {
-    try {
-      const statsData = await api('/api/syllabus/stats');
-      syllabusState.stats = statsData;
-      try { localStorage.setItem(SYLLABUS_STATS_CACHE_KEY, JSON.stringify(statsData)); } catch {}
-    } catch {
-      if (!syllabusState.stats) {
+      if (!raw) {
         try {
-          const cachedStats = localStorage.getItem(SYLLABUS_STATS_CACHE_KEY);
-          if (cachedStats) syllabusState.stats = JSON.parse(cachedStats);
+          const cached = localStorage.getItem(SYLLABUS_CACHE_KEY);
+          if (cached) raw = JSON.parse(cached);
         } catch {}
       }
-    }
-  }
 
-  return syllabusState.index;
+      if (!raw) throw new Error('فایل سرفصل دوره ۵۴ در دسترس نیست (آفلاین).');
+      syllabusState.index = engine.createSyllabusIndex(raw);
+      const firstSubj = syllabusState.index.subjects[0];
+      if (firstSubj) {
+        syllabusState.selectedSubjectCode = firstSubj.subject_code;
+        if (firstSubj.chapters[0]) {
+          syllabusState.expandedChapters.add(`${firstSubj.subject_code}::${firstSubj.chapters[0].chapter_code}`);
+        }
+      }
+    }
+
+    if (!syllabusState.stats || refreshStats) {
+      try {
+        const statsData = await api('/api/syllabus/stats');
+        syllabusState.stats = statsData;
+        try { localStorage.setItem(SYLLABUS_STATS_CACHE_KEY, JSON.stringify(statsData)); } catch {}
+      } catch {
+        if (!syllabusState.stats) {
+          try {
+            const cachedStats = localStorage.getItem(SYLLABUS_STATS_CACHE_KEY);
+            if (cachedStats) syllabusState.stats = JSON.parse(cachedStats);
+          } catch {}
+        }
+      }
+    }
+
+    return syllabusState.index;
+  };
+  const promise = run().finally(() => {
+    if (_syllabusLoadPromise === promise) _syllabusLoadPromise = null;
+  });
+  _syllabusLoadPromise = promise;
+  return promise;
 }
 
 function getConceptLiveMetrics(concept) {

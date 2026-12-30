@@ -126,7 +126,32 @@ function esc(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/`/g, '&#96;');
+}
+
+function sanitizeImageUrl(rawUrl) {
+  const s = String(rawUrl ?? '').trim();
+  if (!s) return '';
+  if (/^\/(?!\/)/.test(s)) return s;
+  try {
+    const parsed = new URL(s, window.location.origin);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.href;
+  } catch {}
+  return '';
+}
+
+function isSafePaymentUrl(rawUrl) {
+  const s = String(rawUrl ?? '').trim();
+  if (!s) return false;
+  if (/^\/(?!\/)/.test(s)) return true;
+  try {
+    const parsed = new URL(s);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 function faNum(n) {
@@ -237,10 +262,43 @@ async function clearSessionState({ clearOffline = true, navigateHomeIfAdmin = tr
 
 // ================= ارتباط با سرور =================
 async function api(path, options = {}) {
-  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  const { timeoutMs = 25000, signal: externalSignal, ...fetchOptions } = options;
+  const headers = { 'Content-Type': 'application/json', ...(fetchOptions.headers || {}) };
   const sentToken = Boolean(state.token);
   if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
-  const res = await fetch(path, { ...options, headers });
+
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timedOut = false;
+  let timeoutId = null;
+  const onExternalAbort = () => { if (controller) controller.abort(externalSignal.reason); };
+  if (controller) {
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort(externalSignal.reason);
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    if (timeoutMs > 0) {
+      timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+    }
+  }
+
+  let res;
+  try {
+    res = await fetch(path, { ...fetchOptions, headers, ...(controller ? { signal: controller.signal } : {}) });
+  } catch (err) {
+    if (timedOut) {
+      const tErr = new Error('زمان پاسخ‌گویی سرور به پایان رسید؛ لطفاً اتصال اینترنت را بررسی کنید.');
+      tErr.status = 408;
+      throw tErr;
+    }
+    throw err;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  }
+
   const data = await res.json().catch(() => ({}));
   const isAuthCredentialEndpoint = /^\/api\/auth\/(login|register)(?:[?#]|$)/.test(String(path));
   if (res.status === 401 && !isAuthCredentialEndpoint && (sentToken || data.tokenExpired)) {
@@ -258,6 +316,7 @@ async function api(path, options = {}) {
 // ================= Toast / Snackbar =================
 function showToast(message, type = 'info') {
   const box = $('#toastContainer');
+  if (!box) return;
   while (box.children.length >= 1) {
     box.firstElementChild.remove();
   }
@@ -276,11 +335,18 @@ function showToast(message, type = 'info') {
 }
 
 // ================= انیمیشن کنفتی (با احترام به کلید پویانمایی) =================
+let confettiRafId = null;
+
 function launchConfetti() {
   if (!state.motionEnabled) return;
   const canvas = $('#confettiCanvas');
   if (!canvas) return;
+  if (confettiRafId !== null) {
+    cancelAnimationFrame(confettiRafId);
+    confettiRafId = null;
+  }
   const ctx = canvas.getContext('2d');
+  if (!ctx) return;
   canvas.width = window.innerWidth;
   canvas.height = window.innerHeight;
   const colors = ['#38bdf8', '#34d399', '#f59e0b', '#ec4899', '#a855f7', '#ffffff'];
@@ -300,6 +366,7 @@ function launchConfetti() {
   function step() {
     if (!state.motionEnabled) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+      confettiRafId = null;
       return;
     }
     ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -322,10 +389,14 @@ function launchConfetti() {
       }
     }
     frame++;
-    if (alive && frame < 140) requestAnimationFrame(step);
-    else ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (alive && frame < 140) {
+      confettiRafId = requestAnimationFrame(step);
+    } else {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      confettiRafId = null;
+    }
   }
-  requestAnimationFrame(step);
+  confettiRafId = requestAnimationFrame(step);
 }
 
 // ================= موتور کاشی زنده ویندوز فون (LiveTileEngine) =================
@@ -510,31 +581,68 @@ document.addEventListener('pointerdown', (e) => {
 })();
 
 // ================= Bottom Sheet =================
+let sheetCloseTimer = null;
+let lastFocusedBeforeSheet = null;
+
+function isSheetOpen() {
+  const overlay = $('#sheetOverlay');
+  return Boolean(overlay && !overlay.classList.contains('hidden') && overlay.classList.contains('open'));
+}
+
 function openSheet(title, htmlContent, opts = {}) {
+  if (sheetCloseTimer !== null) {
+    clearTimeout(sheetCloseTimer);
+    sheetCloseTimer = null;
+  }
+  const overlay = $('#sheetOverlay');
+  if (!isSheetOpen()) {
+    lastFocusedBeforeSheet = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
   $('#sheetTitle').textContent = title;
   $('#sheetContent').innerHTML = htmlContent;
   $('#sheetContent').scrollTop = 0;
   const sheet = $('#bottomSheet');
   if (sheet) sheet.classList.toggle('sheet-wide', Boolean(opts.wide));
-  const overlay = $('#sheetOverlay');
   overlay.classList.remove('hidden');
   overlay.setAttribute('aria-hidden', 'false');
-  requestAnimationFrame(() => overlay.classList.add('open'));
+  requestAnimationFrame(() => {
+    overlay.classList.add('open');
+    const closeBtn = $('#sheetCloseBtn');
+    if (closeBtn && typeof closeBtn.focus === 'function') {
+      closeBtn.focus({ preventScroll: true });
+    }
+  });
 }
 
 function closeSheet() {
   const overlay = $('#sheetOverlay');
+  if (sheetCloseTimer !== null) {
+    clearTimeout(sheetCloseTimer);
+    sheetCloseTimer = null;
+  }
   overlay.classList.remove('open');
   overlay.setAttribute('aria-hidden', 'true');
-  setTimeout(() => {
+  const focusTarget = lastFocusedBeforeSheet;
+  lastFocusedBeforeSheet = null;
+  sheetCloseTimer = setTimeout(() => {
+    sheetCloseTimer = null;
     overlay.classList.add('hidden');
     $('#bottomSheet')?.classList.remove('sheet-wide');
+    if (focusTarget && document.contains(focusTarget) && typeof focusTarget.focus === 'function') {
+      focusTarget.focus({ preventScroll: true });
+    }
   }, 280);
 }
 
 $('#sheetCloseBtn').addEventListener('click', closeSheet);
 $('#sheetOverlay').addEventListener('click', (e) => {
   if (e.target === $('#sheetOverlay')) closeSheet();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && isSheetOpen()) {
+    e.preventDefault();
+    closeSheet();
+  }
 });
 
 // ================= مدیریت ۳ تم مطالعه (روشن کلینیکال / کاغذی / شبانه) =================
@@ -618,6 +726,15 @@ function renderSkeletonGrid(count = 4, { withChart = false } = {}) {
   `;
 }
 
+document.addEventListener('keydown', (e) => {
+  if (e.defaultPrevented || (e.key !== 'Enter' && e.key !== ' ')) return;
+  const el = e.target;
+  if (!(el instanceof Element)) return;
+  if (!el.matches('[role="button"][tabindex="0"]')) return;
+  e.preventDefault();
+  el.click();
+});
+
 function renderStudyUtilityBar() {
   const sz = state.readerFontSize;
   const activeScale = sz <= 14 ? 'sm' : sz >= 17 ? 'lg' : 'md';
@@ -633,9 +750,9 @@ function renderStudyUtilityBar() {
       </div>
       <div class="study-toolbar-group">
         <div class="theme-seg-control" style="padding:3px;" role="radiogroup" aria-label="حالت مطالعه">
-          <button type="button" class="theme-seg-btn ${state.theme === 'light' ? 'active' : ''}" data-set-theme="light" style="min-height:30px;padding:0 9px;font-size:0.71rem;">روشن</button>
-          <button type="button" class="theme-seg-btn ${state.theme === 'paper' ? 'active' : ''}" data-set-theme="paper" style="min-height:30px;padding:0 9px;font-size:0.71rem;">کاغذی</button>
-          <button type="button" class="theme-seg-btn ${state.theme === 'dark' ? 'active' : ''}" data-set-theme="dark" style="min-height:30px;padding:0 9px;font-size:0.71rem;">شبانه</button>
+          <button type="button" role="radio" aria-checked="${state.theme === 'light' ? 'true' : 'false'}" class="theme-seg-btn ${state.theme === 'light' ? 'active' : ''}" data-set-theme="light" style="min-height:30px;padding:0 9px;font-size:0.71rem;">روشن</button>
+          <button type="button" role="radio" aria-checked="${state.theme === 'paper' ? 'true' : 'false'}" class="theme-seg-btn ${state.theme === 'paper' ? 'active' : ''}" data-set-theme="paper" style="min-height:30px;padding:0 9px;font-size:0.71rem;">کاغذی</button>
+          <button type="button" role="radio" aria-checked="${state.theme === 'dark' ? 'true' : 'false'}" class="theme-seg-btn ${state.theme === 'dark' ? 'active' : ''}" data-set-theme="dark" style="min-height:30px;padding:0 9px;font-size:0.71rem;">شبانه</button>
         </div>
         <button type="button" class="util-btn ${state.focusMode ? 'active' : ''}" data-inline-focus-toggle="1" style="min-height:34px;padding:4px 10px;">
           ${renderIconSafe(state.focusMode ? 'focus-exit' : 'focus', { size: 17 })}
@@ -725,7 +842,7 @@ function updateHeaderAndNav() {
     'daily-report': ['گزارش عملکرد روزانه', 'آنالیز ساعت مطالعه و تعداد تست'],
     'study-assistant': ['دستیار مطالعه شخصی', 'تحلیل ۲۷ زمینه، چارت و نقشه راه ۷روزه'],
     'ai-generator': ['موتور سوال‌ساز هوشمند کنکوری', 'تولید تست بالینی از درسنامه با تطبیق سوالات واقعی کشوری'],
-    syllabus: ['درختواره سرفصل دوره ۵۴', '۱۹ درس قفل‌شده · ۱۱۰ فصل · ۴۶۷ میکرومبحث با امتیاز High-Yield']
+    syllabus: ['درختواره سرفصل دوره ۵۴', '۱۹ سرفصل استاندارد · ۱۱۰ فصل · ۴۶۷ میکرومبحث با امتیاز High-Yield']
   };
   const [t, s] = titles[state.currentView] || titles.home;
   $('#headerTitle').textContent = t;
@@ -880,7 +997,7 @@ function renderHomeSubjectsHtml() {
     const pct = s.availableQuestions ? Math.round((s.solvedQuestions / s.availableQuestions) * 100) : 0;
     const tone = getSubjectToneSafe(s.id);
     return `
-      <div class="subject-tile" data-subject-open="${esc(s.id)}" style="--subj-idx:${idx};">
+      <div class="subject-tile" role="button" tabindex="0" data-subject-open="${esc(s.id)}" style="--subj-idx:${idx};">
         <div class="subject-tile-top">
           <div class="subject-icon tone-${tone}">
             ${renderSubjectIconSafe(s.id, { size: 21 })}
@@ -1067,7 +1184,7 @@ function renderHome() {
       idx: 1,
       action: 'syllabus',
       dir: 'side',
-      footerHint: '۱۹ درس قفل‌شده · ۱۱۰ فصل',
+      footerHint: '۱۹ سرفصل استاندارد · ۱۱۰ فصل',
       faces: [
         `
           <div class="metro-head-row">
@@ -1138,7 +1255,7 @@ function renderHome() {
         `
           <div class="metro-head-row">
             <div class="metro-icon-badge tone-emerald has-3d-slot" data-3d-icon="capsule" data-3d-tone="emerald">${renderIconSafe('capsules', { size: 21 })}</div>
-            <span class="metro-kicker emerald">۱۴ درس</span>
+            <span class="metro-kicker emerald">میکرومبحث</span>
           </div>
           <div>
             <div class="metro-title">کپسول میکرومبحثی</div>
@@ -1722,7 +1839,7 @@ function renderLessons() {
       </button>
     </div>
 
-    <div class="tile tile-wide" style="margin-bottom:12px;padding:12px 14px;" id="lessonsOpenMindmapsBtn">
+    <div class="tile tile-wide" role="button" tabindex="0" style="margin-bottom:12px;padding:12px 14px;" id="lessonsOpenMindmapsBtn">
       <div class="tile-row-flex">
         <div style="display:flex;align-items:center;gap:12px;">
           <div class="tile-icon-box tone-accent" style="margin:0;">
@@ -1747,7 +1864,7 @@ function renderLessons() {
     ${filtered.length ? `<div class="cards-responsive-grid">${filtered.map(l => {
       const sub = state.subjects.find(s => s.id === l.subjectId);
       return `
-        <div class="lesson-card" data-open-lesson="${esc(l.id)}">
+        <div class="lesson-card" role="button" tabindex="0" data-open-lesson="${esc(l.id)}">
           <div class="lesson-meta-row">
             <span class="tag tag-accent">${esc(sub?.name || l.subjectId)}</span>
             <span class="tag tag-violet">${esc(l.subtopic)}</span>
@@ -1954,8 +2071,10 @@ function renderLessonReader() {
 
 // ================= ویو ۴: مرکز تست با صفحه‌بندی و جستجو (مناسب ۵۰۰۰+ سوال) =================
 let quizSearchTimer = null;
+let quizHubReqId = 0;
 
 async function fetchQuizHubPage() {
+  const reqId = ++quizHubReqId;
   const qh = state.quizHub;
   qh.loading = true;
   renderQuizHubListOnly();
@@ -1969,13 +2088,17 @@ async function fetchQuizHubPage() {
     if (qh.search.trim()) params.set('search', qh.search.trim());
     if (qh.cycle54) params.set('cycle54', 'true');
     const res = await api(`/api/questions?${params.toString()}`);
+    if (reqId !== quizHubReqId) return;
     qh.items = res.items || [];
     qh.pagination = res.pagination || { page: 1, limit: 20, total: 0, totalPages: 1 };
   } catch (err) {
+    if (reqId !== quizHubReqId) return;
     showToast(err.message, 'error');
   } finally {
-    qh.loading = false;
-    renderQuizHubListOnly();
+    if (reqId === quizHubReqId) {
+      qh.loading = false;
+      renderQuizHubListOnly();
+    }
   }
 }
 
@@ -2002,7 +2125,7 @@ function renderQuizHub() {
     </div>
 
     <div class="bento-grid" style="margin-bottom:14px;">
-      <div class="tile" id="hubOpenBuilder">
+      <div class="tile" role="button" tabindex="0" id="hubOpenBuilder">
         <div class="tile-head-row">
           <div class="tile-icon-box tone-violet">${renderIconSafe('builder', { size: 22 })}</div>
           <span class="tile-kicker violet">۳ مود هوشمند</span>
@@ -2011,7 +2134,7 @@ function renderQuizHub() {
         <div class="tile-sub">درسمحور، مبحث‌محور و مروری شخصی‌سازی‌شده</div>
       </div>
 
-      <div class="tile" id="hubOpenStages">
+      <div class="tile" role="button" tabindex="0" id="hubOpenStages">
         <div class="tile-head-row">
           <div class="tile-icon-box tone-amber">${renderIconSafe('stages', { size: 22 })}</div>
           <span class="tile-kicker amber tabular-nums">۲۱ / ۱۶ مرحله</span>
@@ -2020,7 +2143,7 @@ function renderQuizHub() {
         <div class="tile-sub">برنامه مبحثی دستیاری و پره‌انترنی</div>
       </div>
 
-      <div class="tile" id="hubStartStudy">
+      <div class="tile" role="button" tabindex="0" id="hubStartStudy">
         <div class="tile-head-row">
           <div class="tile-icon-box tone-accent">${renderIconSafe('shuffle', { size: 22 })}</div>
           <span class="tile-kicker accent">رایگان</span>
@@ -2029,7 +2152,7 @@ function renderQuizHub() {
         <div class="tile-sub">مشاهده یک پاسخ تشریحی کامل با هایلایت ۴رنگ</div>
       </div>
 
-      <div class="tile" id="hubStartMistakes">
+      <div class="tile" role="button" tabindex="0" id="hubStartMistakes">
         <div class="tile-head-row">
           <div class="tile-icon-box tone-rose">${renderIconSafe('review-boxes', { size: 22 })}</div>
           <span class="tile-kicker rose tabular-nums">${faNum(m.wrongCount + (m.blankCount || 0) + m.doubtfulCount)} تست</span>
@@ -2133,7 +2256,7 @@ function renderQuizHubListOnly() {
     ${qh.items.map((q, i) => {
       const sub = state.subjects.find(s => s.id === q.subjectId);
       return `
-        <div class="lesson-card" data-jump-q="${esc(q.id)}" style="padding:13px;">
+        <div class="lesson-card" role="button" tabindex="0" data-jump-q="${esc(q.id)}" style="padding:13px;">
           <div class="lesson-meta-row">
             <span class="tag tag-accent">${esc(sub?.name || q.subjectId)}</span>
             <span class="tag tag-violet">${esc(q.year)}</span>
@@ -2215,17 +2338,31 @@ function renderQuizRunner() {
   const qz = state.quiz;
   if (!qz) return navigate('quiz-hub', { pushHistory: false });
   if (qz.finished) return renderQuizSummary();
+  if (!Array.isArray(qz.questions) || qz.questions.length === 0) {
+    $('#view-quiz-runner').innerHTML = `
+      <div class="empty-state">
+        <span class="material-symbols-rounded">search_off</span>
+        <p>سوالی برای این جلسه آزمون یافت نشد.</p>
+        <button type="button" class="btn btn-primary" id="emptyQuizBackBtn" style="margin-top:10px;">بازگشت به مرکز تست</button>
+      </div>
+    `;
+    $('#emptyQuizBackBtn')?.addEventListener('click', () => navigate('quiz-hub', { pushHistory: false }));
+    return;
+  }
+  if (qz.index < 0 || qz.index >= qz.questions.length) qz.index = 0;
 
   const q = qz.questions[qz.index];
+  if (!q) return navigate('quiz-hub', { pushHistory: false });
+  const options = Array.isArray(q.options) ? q.options : [];
   const sub = state.subjects.find(s => s.id === q.subjectId);
   const selected = qz.answers[q.id];
   const sol = qz.solutions[q.id];
-  const hasAnswered = selected !== undefined;
   const struckSet = qz.struck[q.id] || new Set();
   const letters = ['الف', 'ب', 'ج', 'د'];
   const pct = Math.round(((qz.index + 1) / qz.questions.length) * 100);
   const shouldAnim = qz.animateNext;
   qz.animateNext = false;
+  const safeImgUrl = sanitizeImageUrl(q.imageUrl);
 
   const secDisplay = qz.mode === 'exam'
     ? Math.max(0, qz.totalDurationSec - qz.elapsedSec)
@@ -2245,15 +2382,22 @@ function renderQuizRunner() {
         </span>
       </div>
       <div style="display:flex;align-items:center;gap:6px;">
-        <button class="icon-btn small ${q.isDoubtful ? 'admin-glow' : ''}" id="toggleDoubtBtn" title="تگ شک‌دار (ارسال به مرور هوشمند)">
+        <button type="button" class="icon-btn small ${q.isDoubtful ? 'admin-glow' : ''}" id="toggleDoubtBtn" title="تگ شک‌دار (ارسال به مرور هوشمند)" aria-label="نشان‌گذاری به‌عنوان شک‌دار">
           <span class="material-symbols-rounded" style="font-size:18px;color:${q.isDoubtful ? 'var(--amber-text)' : ''};">help</span>
         </button>
-        <button class="icon-btn small" id="toggleBookBtn" title="نشان‌کردن تست">
+        <button type="button" class="icon-btn small" id="toggleBookBtn" title="نشان‌کردن تست" aria-label="نشان‌کردن تست">
           <span class="material-symbols-rounded" style="font-size:18px;color:${q.isBookmarked ? 'var(--accent)' : ''};">${q.isBookmarked ? 'bookmark' : 'bookmark_border'}</span>
         </button>
-        ${qz.mode === 'exam' ? `<button class="pill-btn" style="background:var(--rose-soft);color:var(--rose-text);border-color:var(--rose-border);" id="finishExamEarlyBtn">ثبت و پایان</button>` : ''}
+        ${qz.mode === 'exam' ? `<button type="button" class="pill-btn" style="background:var(--rose-soft);color:var(--rose-text);border-color:var(--rose-border);" id="finishExamEarlyBtn" ${qz.submitting ? 'disabled' : ''}>ثبت و پایان</button>` : ''}
       </div>
     </div>
+
+    ${qz.submitError ? `
+      <div class="bulk-alert bulk-alert-err" role="alert" style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <span>ثبت پاسخنامه انجام نشد: ${esc(qz.submitError)}</span>
+        <button type="button" class="btn btn-primary" id="retryFinishExamBtn" style="padding:6px 12px;min-height:36px;font-size:0.78rem;">تلاش مجدد ثبت آزمون</button>
+      </div>
+    ` : ''}
 
     ${renderStudyUtilityBar()}
 
@@ -2271,14 +2415,14 @@ function renderQuizRunner() {
             ${q.cycle54Tag ? '<span class="tag tag-amber">منبع ۵۴</span>' : ''}
           </div>
           <div class="question-stem selectable-text">${esc(q.stem)}</div>
-          ${q.imageUrl ? `<img src="${esc(q.imageUrl)}" alt="تصویر بالینی سوال" class="question-clinical-img" />` : ''}
+          ${safeImgUrl ? `<img src="${esc(safeImgUrl)}" alt="تصویر بالینی سوال" class="question-clinical-img" referrerpolicy="no-referrer" loading="lazy" />` : ''}
           <div style="font-size:0.72rem;color:var(--text-muted);margin-top:10px;">
             ${qz.mode === 'exam' ? 'کلیک مجدد روی گزینه انتخابی آن را به حالت «نزده» برمی‌گرداند.' : 'برای خط‌زدن گزینه‌های غلط روی آیکون چشم کنار هر گزینه بزنید.'}
           </div>
         </div>
 
         <div id="optionsList">
-          ${q.options.map((opt, idx) => {
+          ${options.map((opt, idx) => {
             let cls = '';
             if (struckSet.has(idx) && !sol) cls += ' struck';
             if (qz.mode === 'exam' && selected === idx) {
@@ -2289,9 +2433,9 @@ function renderQuizRunner() {
             }
             return `
               <div class="option-btn ${cls}" data-opt-idx="${idx}">
-                <span class="opt-letter">${letters[idx]}</span>
+                <span class="opt-letter">${letters[idx] || faNum(idx + 1)}</span>
                 <span class="opt-text">${esc(opt)}</span>
-                <button class="opt-strike-btn" data-strike-idx="${idx}" title="خط زدن گزینه غلط">
+                <button type="button" class="opt-strike-btn" data-strike-idx="${idx}" title="خط زدن گزینه غلط" aria-label="خط زدن گزینه ${letters[idx] || faNum(idx + 1)}">
                   <span class="material-symbols-rounded" style="font-size:18px;">visibility_off</span>
                 </button>
               </div>
@@ -2300,11 +2444,11 @@ function renderQuizRunner() {
         </div>
 
         <div class="quiz-actions-bar">
-          <button class="btn btn-ghost" style="flex:1;" id="prevQBtn" ${qz.index === 0 ? 'disabled' : ''}>
+          <button type="button" class="btn btn-ghost" style="flex:1;" id="prevQBtn" ${(qz.index === 0 || qz.submitting) ? 'disabled' : ''}>
             <span class="material-symbols-rounded">arrow_forward</span>
             قبلی
           </button>
-          <button class="btn btn-primary" style="flex:2;" id="nextQBtn" ${qz.submitting ? 'disabled' : ''}>
+          <button type="button" class="btn btn-primary" style="flex:2;" id="nextQBtn" ${qz.submitting ? 'disabled' : ''}>
             ${qz.index === qz.questions.length - 1 ? (qz.mode === 'exam' ? 'تصحیح و کارنامه نهایی' : 'پایان و مشاهده کارنامه') : 'سوال بعدی'}
             <span class="material-symbols-rounded">arrow_back</span>
           </button>
@@ -2316,7 +2460,7 @@ function renderQuizRunner() {
         <div class="reader-box" style="margin-bottom:0;">
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--border-subtle);">
             <span style="font-size:0.82rem;font-weight:800;color:${selected === sol.correctIndex ? 'var(--emerald-text)' : 'var(--rose-text)'};">
-              ${selected === undefined ? `پاسخ صحیح: گزینه ${letters[sol.correctIndex]}` : selected === sol.correctIndex ? '✓ پاسخ صحیح ثبت شد' : `✕ پاسخ صحیح: گزینه ${letters[sol.correctIndex]}`}
+              ${selected === undefined ? `پاسخ صحیح: گزینه ${letters[sol.correctIndex] || faNum((sol.correctIndex || 0) + 1)}` : selected === sol.correctIndex ? '✓ پاسخ صحیح ثبت شد' : `✕ پاسخ صحیح: گزینه ${letters[sol.correctIndex] || faNum((sol.correctIndex || 0) + 1)}`}
             </span>
             <span style="font-size:0.74rem;color:var(--text-muted);">${esc(sol.reference || q.reference)}</span>
           </div>
@@ -2324,7 +2468,7 @@ function renderQuizRunner() {
           ${sol.locked ? `
             <div style="padding:14px;border-radius:12px;background:var(--amber-soft);border:1px solid var(--amber-border);margin-bottom:12px;text-align:center;">
               <p style="font-size:0.82rem;line-height:1.7;margin-bottom:10px;color:var(--amber-text);">${esc(sol.explanation)}</p>
-              <button class="btn btn-gold" id="unlockFromQuizBtn" style="padding:8px 16px;min-height:40px;font-size:0.78rem;">باز کردن پاسخ تشریحی (VIP)</button>
+              <button type="button" class="btn btn-gold" id="unlockFromQuizBtn" style="padding:8px 16px;min-height:40px;font-size:0.78rem;">باز کردن پاسخ تشریحی (VIP)</button>
             </div>
           ` : `
             ${typeof renderInteractiveExplanationHtml === 'function'
@@ -2343,13 +2487,13 @@ function renderQuizRunner() {
           ${state.user ? `
             <div style="font-size:0.74rem;color:var(--text-secondary);margin-bottom:5px;font-weight:700;">تنظیم فاصله مرور هوشمند (FSRS):</div>
             <div class="fsrs-bar">
-              <button class="fsrs-btn again ${sol.rated === 'again' ? 'picked' : ''}" data-fsrs-rate="again">دوباره (۱۲ ساعت)</button>
-              <button class="fsrs-btn hard ${sol.rated === 'hard' ? 'picked' : ''}" data-fsrs-rate="hard">سخت (۱ روز)</button>
-              <button class="fsrs-btn good ${sol.rated === 'good' ? 'picked' : ''}" data-fsrs-rate="good">مسلط (فاصله بیشتر)</button>
+              <button type="button" class="fsrs-btn again ${sol.rated === 'again' ? 'picked' : ''}" data-fsrs-rate="again">دوباره (۱۲ ساعت)</button>
+              <button type="button" class="fsrs-btn hard ${sol.rated === 'hard' ? 'picked' : ''}" data-fsrs-rate="hard">سخت (۱ روز)</button>
+              <button type="button" class="fsrs-btn good ${sol.rated === 'good' ? 'picked' : ''}" data-fsrs-rate="good">مسلط (فاصله بیشتر)</button>
             </div>
           ` : ''}
 
-          <button class="btn btn-ghost btn-full" id="quizAiTutorBtn">
+          <button type="button" class="btn btn-ghost btn-full" id="quizAiTutorBtn">
             <span class="material-symbols-rounded" style="color:var(--accent);">auto_awesome</span>
             پرسش از استاد هوشمند بالینی درباره این تست
           </button>
@@ -2361,6 +2505,17 @@ function renderQuizRunner() {
 
   const runnerEl = $('#view-quiz-runner');
   bindStudyUtilityBar(runnerEl);
+
+  const qImg = $('.question-clinical-img', runnerEl);
+  if (qImg) {
+    qImg.addEventListener('error', () => { qImg.style.display = 'none'; }, { once: true });
+    if (qImg.complete && qImg.naturalWidth === 0) qImg.style.display = 'none';
+  }
+
+  $('#retryFinishExamBtn', runnerEl)?.addEventListener('click', () => {
+    qz.submitError = null;
+    finishQuizSession();
+  });
 
   if (showSplitSolution && !sol.locked) {
     if (typeof bindInteractiveExplanation === 'function') {
@@ -2377,7 +2532,7 @@ function renderQuizRunner() {
     }
   }
 
-  $$('[data-strike-idx]').forEach(btn => btn.addEventListener('click', (e) => {
+  $$('[data-strike-idx]', runnerEl).forEach(btn => btn.addEventListener('click', (e) => {
     e.stopPropagation();
     const idx = Number(btn.dataset.strikeIdx);
     if (!qz.struck[q.id]) qz.struck[q.id] = new Set();
@@ -2386,7 +2541,7 @@ function renderQuizRunner() {
     renderQuizRunner();
   }));
 
-  $$('[data-opt-idx]').forEach(btn => btn.addEventListener('click', async () => {
+  $$('[data-opt-idx]', runnerEl).forEach(btn => btn.addEventListener('click', async () => {
     const idx = Number(btn.dataset.optIdx);
     if (qz.mode === 'study') {
       if (qz.solutions[q.id] || qz.submitting) return;
@@ -2398,6 +2553,7 @@ function renderQuizRunner() {
           method: 'POST',
           body: JSON.stringify({ questionId: q.id, selectedIndex: idx, timeSpentSec: spent })
         });
+        if (state.quiz !== qz) return;
         qz.solutions[q.id] = res;
         if (res.personalNote !== undefined) q.personalNote = res.personalNote;
         if (res.explanationHighlights !== undefined) q.explanationHighlights = res.explanationHighlights;
@@ -2408,55 +2564,71 @@ function renderQuizRunner() {
           saveGuestProgress();
         }
       } catch (err) {
-        delete qz.answers[q.id];
+        if (state.quiz === qz) delete qz.answers[q.id];
         showToast(err.message, 'error');
       } finally {
         qz.submitting = false;
-        renderQuizRunner();
+        if (state.currentView === 'quiz-runner' && state.quiz === qz) {
+          renderQuizRunner();
+        }
       }
       return;
     }
 
     // حالت آزمون شبیه‌ساز: ذخیره محلی تا پایان آزمون (بدون ثبت زودهنگام در سرور)
+    if (qz.submitting) return;
     if (qz.answers[q.id] === idx) delete qz.answers[q.id];
     else qz.answers[q.id] = idx;
     renderQuizRunner();
   }));
 
-  $$('[data-fsrs-rate]').forEach(btn => btn.addEventListener('click', async () => {
+  $$('[data-fsrs-rate]', runnerEl).forEach(btn => btn.addEventListener('click', async () => {
     const rating = btn.dataset.fsrsRate;
+    const rateBtns = $$('[data-fsrs-rate]', runnerEl);
+    rateBtns.forEach(b => { b.disabled = true; });
     try {
       await api('/api/quiz/rate', { method: 'POST', body: JSON.stringify({ questionId: q.id, rating }) });
+      if (state.quiz !== qz) return;
       if (qz.solutions[q.id]) qz.solutions[q.id].rated = rating;
       showToast('زمان مرور بعدی FSRS تنظیم شد.', 'success');
-      renderQuizRunner();
+      if (state.currentView === 'quiz-runner') renderQuizRunner();
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      rateBtns.forEach(b => { b.disabled = false; });
     }
   }));
 
-  $('#toggleBookBtn')?.addEventListener('click', () => toggleFlag('bookmarks', q));
-  $('#toggleDoubtBtn')?.addEventListener('click', () => toggleFlag('doubtful', q));
-  $('#finishExamEarlyBtn')?.addEventListener('click', finishQuizSession);
-  $('#unlockFromQuizBtn')?.addEventListener('click', openVipStoreSheet);
-  $('#quizAiTutorBtn')?.addEventListener('click', () => openAiTutorSheet({ questionId: q.id, contextTitle: `سوال ${sub?.name || ''}` }));
+  $('#toggleBookBtn', runnerEl)?.addEventListener('click', () => toggleFlag('bookmarks', q));
+  $('#toggleDoubtBtn', runnerEl)?.addEventListener('click', () => toggleFlag('doubtful', q));
+  $('#finishExamEarlyBtn', runnerEl)?.addEventListener('click', finishQuizSession);
+  $('#unlockFromQuizBtn', runnerEl)?.addEventListener('click', openVipStoreSheet);
+  $('#quizAiTutorBtn', runnerEl)?.addEventListener('click', () => openAiTutorSheet({ questionId: q.id, contextTitle: `سوال ${sub?.name || ''}` }));
 
-  $('#prevQBtn')?.addEventListener('click', () => {
+  $('#prevQBtn', runnerEl)?.addEventListener('click', () => {
+    if (qz.submitting) return;
     if (qz.index > 0) { qz.index--; qz.qStartedAt = Date.now(); qz.animateNext = true; renderQuizRunner(); }
   });
-  $('#nextQBtn')?.addEventListener('click', () => {
+  $('#nextQBtn', runnerEl)?.addEventListener('click', () => {
+    if (qz.submitting) return;
     if (qz.index < qz.questions.length - 1) { qz.index++; qz.qStartedAt = Date.now(); qz.animateNext = true; renderQuizRunner(); }
     else finishQuizSession();
   });
 
-  // سوایپ هوشمند (نادیده گرفتن هنگام انتخاب متن)
-  const card = $('#swipeQuestionCard');
+  // سوایپ هوشمند (نادیده گرفتن هنگام انتخاب متن، اسکرول عمودی یا در حال ارسال)
+  const card = $('#swipeQuestionCard', runnerEl);
   let touchStartX = 0;
-  card?.addEventListener('touchstart', (e) => { touchStartX = e.changedTouches[0].clientX; }, { passive: true });
+  let touchStartY = 0;
+  card?.addEventListener('touchstart', (e) => {
+    touchStartX = e.changedTouches[0].clientX;
+    touchStartY = e.changedTouches[0].clientY;
+  }, { passive: true });
   card?.addEventListener('touchend', (e) => {
+    if (qz.submitting) return;
     if (window.getSelection && window.getSelection().toString().trim().length > 0) return;
     const dx = e.changedTouches[0].clientX - touchStartX;
-    if (Math.abs(dx) > 75) {
+    const dy = e.changedTouches[0].clientY - touchStartY;
+    if (Math.abs(dx) > 75 && Math.abs(dx) > Math.abs(dy) * 1.5) {
       if (dx > 0 && qz.index < qz.questions.length - 1) { qz.index++; qz.qStartedAt = Date.now(); qz.animateNext = true; renderQuizRunner(); }
       else if (dx < 0 && qz.index > 0) { qz.index--; qz.qStartedAt = Date.now(); qz.animateNext = true; renderQuizRunner(); }
     }
@@ -2495,6 +2667,7 @@ async function finishQuizSession() {
 
   if (qz.mode === 'exam') {
     qz.submitting = true;
+    qz.submitError = null;
     renderQuizRunner();
     try {
       const res = await api('/api/quiz/submit-exam', {
@@ -2506,6 +2679,7 @@ async function finishQuizSession() {
           stageMeta: qz.stageMeta || null
         })
       });
+      if (state.quiz !== qz) return;
       qz.examSummary = res.summary;
       for (const item of res.review || []) {
         qz.solutions[item.id] = item;
@@ -2516,13 +2690,19 @@ async function finishQuizSession() {
       if (!state.user) saveGuestProgress();
       if (res.user) state.user = res.user;
       qz.finished = true;
+      qz.submitError = null;
       if (res.summary.pct >= 60) launchConfetti();
       bootstrapApp({ silent: true });
     } catch (err) {
-      showToast(err.message, 'error');
+      if (state.quiz === qz) {
+        qz.submitError = err.message || 'خطا در ثبت پاسخنامه';
+      }
+      showToast(err.message || 'خطا در ثبت پاسخنامه', 'error');
     } finally {
       qz.submitting = false;
-      renderQuizRunner();
+      if (state.currentView === 'quiz-runner' && state.quiz === qz) {
+        renderQuizRunner();
+      }
     }
     return;
   }
@@ -2536,8 +2716,10 @@ async function finishQuizSession() {
     else wrong++;
   }
   const total = qz.questions.length;
-  const pct = total ? Math.max(0, Math.round(((correct * 3 - wrong) / (total * 3)) * 100)) : 0;
-  qz.examSummary = { total, correct, wrong, blank, pct, score600: Math.round((pct / 100) * 600) };
+  const rawRatio = total ? (correct * 3 - wrong) / (total * 3) : 0;
+  const pct = Math.max(0, Math.round(rawRatio * 100));
+  const score600 = Math.max(0, Math.round(rawRatio * 600));
+  qz.examSummary = { total, correct, wrong, blank, pct, score600 };
   qz.finished = true;
   if (pct >= 60) launchConfetti();
   bootstrapApp({ silent: true });
@@ -2612,7 +2794,7 @@ function renderAnalytics() {
     </div>
 
     <div class="bento-grid" style="margin-bottom:16px;">
-      <div class="tile" id="anOpenAssistant">
+      <div class="tile" role="button" tabindex="0" id="anOpenAssistant">
         <div class="tile-head-row">
           <div class="tile-icon-box tone-accent">${renderIconSafe('assistant', { size: 22 })}</div>
           <span class="tile-kicker accent">۲۷ زمینه</span>
@@ -2621,7 +2803,7 @@ function renderAnalytics() {
         <div class="tile-sub">چارت راداری، جدول ۲۷ شاخص و نقشه راه ۷روزه</div>
       </div>
 
-      <div class="tile" id="anOpenDaily">
+      <div class="tile" role="button" tabindex="0" id="anOpenDaily">
         <div class="tile-head-row">
           <div class="tile-icon-box tone-amber">${renderIconSafe('daily-report', { size: 22 })}</div>
           <span class="tile-kicker amber">اتوماتیک</span>
@@ -2630,7 +2812,7 @@ function renderAnalytics() {
         <div class="tile-sub">ساعت مطالعه و تعداد تست به تفکیک درس</div>
       </div>
 
-      <div class="tile" id="anOpenSmartReview">
+      <div class="tile" role="button" tabindex="0" id="anOpenSmartReview">
         <div class="tile-head-row">
           <div class="tile-icon-box tone-rose">${renderIconSafe('review-boxes', { size: 22 })}</div>
           <span class="tile-kicker rose tabular-nums">${faNum(m.wrongCount + (m.blankCount || 0) + m.dueReviewCount)} کارت</span>
@@ -2639,7 +2821,7 @@ function renderAnalytics() {
         <div class="tile-sub">اشتباه، سفید (نزده)، دشوار و FSRS</div>
       </div>
 
-      <div class="tile" id="anOpenBookmarks">
+      <div class="tile" role="button" tabindex="0" id="anOpenBookmarks">
         <div class="tile-head-row">
           <div class="tile-icon-box tone-violet">${renderIconSafe('bookmarks', { size: 22 })}</div>
           <span class="tile-kicker violet tabular-nums">${faNum(m.bookmarkedCount || 0)} نشان</span>
@@ -2719,9 +2901,9 @@ function renderAppearanceSettingsCard() {
           <div class="settings-row-desc">انتخاب تم روشن کلینیکال، کاغذی بدون نور آبی یا شبانه کشیک</div>
         </div>
         <div class="theme-seg-control" style="min-width:210px;" role="radiogroup" aria-label="تم نمایش">
-          <button type="button" class="theme-seg-btn ${state.theme === 'light' ? 'active' : ''}" data-set-theme="light">روشن</button>
-          <button type="button" class="theme-seg-btn ${state.theme === 'paper' ? 'active' : ''}" data-set-theme="paper">کاغذی</button>
-          <button type="button" class="theme-seg-btn ${state.theme === 'dark' ? 'active' : ''}" data-set-theme="dark">شبانه</button>
+          <button type="button" role="radio" aria-checked="${state.theme === 'light' ? 'true' : 'false'}" class="theme-seg-btn ${state.theme === 'light' ? 'active' : ''}" data-set-theme="light">روشن</button>
+          <button type="button" role="radio" aria-checked="${state.theme === 'paper' ? 'true' : 'false'}" class="theme-seg-btn ${state.theme === 'paper' ? 'active' : ''}" data-set-theme="paper">کاغذی</button>
+          <button type="button" role="radio" aria-checked="${state.theme === 'dark' ? 'true' : 'false'}" class="theme-seg-btn ${state.theme === 'dark' ? 'active' : ''}" data-set-theme="dark">شبانه</button>
         </div>
       </div>
 
@@ -2798,7 +2980,7 @@ function renderProfile() {
 
       ${renderAppearanceSettingsCard()}
 
-      <div class="tile tile-wide" id="profVipPreview">
+      <div class="tile tile-wide" role="button" tabindex="0" id="profVipPreview">
         <div class="tile-row-flex">
           <div style="display:flex;align-items:center;gap:12px;">
             <div class="tile-icon-box tone-amber" style="margin:0;">${renderIconSafe('crown', { size: 22 })}</div>
@@ -2822,9 +3004,9 @@ function renderProfile() {
     <div class="tile tile-wide hero-tile" style="margin-bottom:12px;">
       <div class="tile-row-flex">
         <div style="display:flex;align-items:center;gap:12px;">
-          <div class="brand-avatar" style="width:52px;height:52px;border-radius:16px;font-size:1.2rem;font-weight:900;">${esc(u.name.slice(0, 1))}</div>
+          <div class="brand-avatar" style="width:52px;height:52px;border-radius:16px;font-size:1.2rem;font-weight:900;">${esc(String(u.name || 'ک').slice(0, 1))}</div>
           <div>
-            <div style="font-size:1.02rem;font-weight:900;color:var(--text-primary);">${esc(u.name)}</div>
+            <div style="font-size:1.02rem;font-weight:900;color:var(--text-primary);">${esc(u.name || 'کاربر')}</div>
             <div class="mono-num" style="font-size:0.8rem;color:var(--text-secondary);">${esc(u.phone)}</div>
             <div style="display:flex;gap:6px;margin-top:6px;">
               ${u.isVip ? `<span class="mini-chip vip">VIP فعال (${faNum(u.vipDaysLeft)} روز)</span>` : '<span class="mini-chip" style="background:var(--bg-surface-2);color:var(--text-secondary);border:1px solid var(--border-subtle);">کاربر عادی</span>'}
@@ -2843,7 +3025,7 @@ function renderProfile() {
 
     <div style="display:grid;gap:10px;">
       ${u.isAdmin ? `
-        <div class="tile tile-holo" id="profOpenAdminHub">
+        <div class="tile tile-holo" role="button" tabindex="0" id="profOpenAdminHub">
           <div class="tile-row-flex">
             <div style="display:flex;align-items:center;gap:11px;">
               <span class="material-symbols-rounded" style="font-size:26px;color:var(--emerald-text);">admin_panel_settings</span>
@@ -2855,7 +3037,7 @@ function renderProfile() {
             <span class="material-symbols-rounded" style="color:var(--emerald-text);">chevron_left</span>
           </div>
         </div>` : `
-        <div class="tile" id="profUnlockAdminCodeBtn">
+        <div class="tile" role="button" tabindex="0" id="profUnlockAdminCodeBtn">
           <div class="tile-row-flex">
             <div style="display:flex;align-items:center;gap:11px;">
               <span class="material-symbols-rounded" style="font-size:24px;color:var(--accent);">vpn_key</span>
@@ -2868,7 +3050,7 @@ function renderProfile() {
           </div>
         </div>`}
 
-      <div class="tile" id="profVipStoreBtn">
+      <div class="tile" role="button" tabindex="0" id="profVipStoreBtn">
         <div class="tile-row-flex">
           <div style="display:flex;align-items:center;gap:11px;">
             <span class="material-symbols-rounded" style="font-size:24px;color:var(--amber-text);">workspace_premium</span>
@@ -2945,7 +3127,7 @@ function openAuthSheet(mode = 'login') {
     ${!isReg && state.demoMode ? `
       <div style="margin-top:14px;padding:11px;border-radius:14px;background:var(--bg-surface-2);font-size:0.73rem;color:var(--text-secondary);line-height:1.7;">
         <strong>حساب تستی کاربر عادی (محیط آزمایشی):</strong><br/>
-        • شماره: <code dir="ltr">09121111111</code> / رمز: <code dir="ltr">123456</code>
+        • شماره: <code dir="ltr">09121111111</code> / رمز عبور تنظیم‌شده در سرور
       </div>` : ''}
   `);
 
@@ -2985,11 +3167,14 @@ function openAdminUnlockSheet() {
         <label class="form-label">کد فعال‌سازی ادمین</label>
         <input class="form-input" name="code" dir="ltr" required style="text-align:center;font-weight:800;letter-spacing:1px;" />
       </div>
-      <button type="submit" class="btn btn-emerald btn-full"><span class="material-symbols-rounded">lock_open</span>تایید و باز کردن پنل</button>
+      <button type="submit" class="btn btn-emerald btn-full" id="adminCodeSubmitBtn"><span class="material-symbols-rounded">lock_open</span>تایید و باز کردن پنل</button>
     </form>
   `);
   $('#adminCodeForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const btn = $('#adminCodeSubmitBtn');
+    if (btn?.disabled) return;
+    if (btn) btn.disabled = true;
     const code = new FormData(e.target).get('code');
     try {
       const res = await api('/api/auth/unlock-admin', { method: 'POST', body: JSON.stringify({ code }) });
@@ -3002,6 +3187,8 @@ function openAdminUnlockSheet() {
       navigate('admin');
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
     }
   });
 }
@@ -3020,11 +3207,14 @@ function openVipStoreSheet() {
     if (!plan) return;
     const discountPct = appliedCoupon?.percent || 0;
     const finalPrice = Math.max(0, Math.round((plan.price * (100 - discountPct)) / 100));
+    const payModeLabel = state.paymentMode === 'sandbox'
+      ? 'آزمایشی (Sandbox)'
+      : String(state.paymentMode || 'online').toUpperCase();
 
     host.innerHTML = `
       <div style="margin-bottom:12px;">
         ${state.plans.map(p => `
-          <div class="plan-tile ${p.id === selectedPlanId ? 'selected' : ''}" data-pick-plan="${esc(p.id)}">
+          <div class="plan-tile ${p.id === selectedPlanId ? 'selected' : ''}" role="button" tabindex="0" data-pick-plan="${esc(p.id)}">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
               <div>
                 <strong style="font-size:0.9rem;">${esc(p.title)}</strong>
@@ -3045,17 +3235,18 @@ function openVipStoreSheet() {
         ${(plan.features || []).map(f => `<div style="font-size:0.76rem;color:var(--text-secondary);margin-bottom:4px;">✓ ${esc(f)}</div>`).join('')}
       </div>
 
-      <div style="display:flex;gap:7px;margin-bottom:12px;">
+      <div style="display:flex;gap:7px;margin-bottom:12px;align-items:center;">
         <input id="couponInput" class="form-input" dir="ltr" placeholder="کد تخفیف (مثلاً RESI54)" value="${esc(appliedCoupon?.code || '')}" />
-        <button class="btn btn-ghost" id="applyCouponBtn" style="flex-shrink:0;">اعمال</button>
+        <button type="button" class="btn btn-ghost" id="applyCouponBtn" style="flex-shrink:0;">اعمال</button>
+        ${appliedCoupon ? `<button type="button" class="btn btn-danger" id="clearCouponBtn" style="flex-shrink:0;padding:8px 10px;" aria-label="حذف کد تخفیف" title="حذف کد تخفیف">حذف</button>` : ''}
       </div>
 
-      <button class="btn ${finalPrice === 0 ? 'btn-emerald' : 'btn-gold'} btn-full" id="payNowBtn">
+      <button type="button" class="btn ${finalPrice === 0 ? 'btn-emerald' : 'btn-gold'} btn-full" id="payNowBtn">
         <span class="material-symbols-rounded">${finalPrice === 0 ? 'verified' : 'credit_card'}</span>
         ${finalPrice === 0 ? 'فعال‌سازی رایگان اشتراک (تخفیف ۱۰۰٪)' : `پرداخت آنلاین ${faNum(finalPrice)} تومان${discountPct ? ` (${faNum(discountPct)}٪ تخفیف)` : ''}`}
       </button>
       <div style="text-align:center;font-size:0.69rem;color:var(--text-muted);margin-top:8px;">
-        حالت درگاه فعلی: ${state.paymentMode === 'sandbox' ? 'آزمایشی (Sandbox)' : state.paymentMode.toUpperCase()} • فعال‌سازی آنی
+        حالت درگاه فعلی: ${esc(payModeLabel)} • فعال‌سازی آنی
       </div>
     `;
 
@@ -3064,9 +3255,25 @@ function openVipStoreSheet() {
       renderStoreBody();
     }));
 
+    $('#clearCouponBtn', host)?.addEventListener('click', () => {
+      appliedCoupon = null;
+      showToast('کد تخفیف حذف شد.', 'info');
+      renderStoreBody();
+    });
+
     $('#applyCouponBtn', host).addEventListener('click', async () => {
       const code = $('#couponInput', host).value.trim();
-      if (!code) return;
+      if (!code) {
+        if (appliedCoupon) {
+          appliedCoupon = null;
+          showToast('کد تخفیف حذف شد.', 'info');
+          renderStoreBody();
+        }
+        return;
+      }
+      const btn = $('#applyCouponBtn', host);
+      if (btn.disabled) return;
+      btn.disabled = true;
       try {
         const res = await api('/api/payment/coupon', { method: 'POST', body: JSON.stringify({ code }) });
         appliedCoupon = res.coupon;
@@ -3074,6 +3281,8 @@ function openVipStoreSheet() {
         renderStoreBody();
       } catch (err) {
         showToast(err.message, 'error');
+      } finally {
+        if (btn && document.contains(btn)) btn.disabled = false;
       }
     });
 
@@ -3083,6 +3292,7 @@ function openVipStoreSheet() {
         return openAuthSheet('login');
       }
       const btn = $('#payNowBtn', host);
+      if (btn.disabled) return;
       btn.disabled = true;
       try {
         const res = await api('/api/payment/initiate', {
@@ -3097,6 +3307,9 @@ function openVipStoreSheet() {
           return;
         }
         if (res.mode === 'redirect' && res.paymentUrl) {
+          if (!isSafePaymentUrl(res.paymentUrl)) {
+            throw new Error('آدرس درگاه پرداخت نامعتبر است.');
+          }
           window.location.href = res.paymentUrl;
           return;
         }
@@ -3119,13 +3332,21 @@ function openSandboxGatewaySheet(order) {
       <div style="font-size:1.35rem;font-weight:900;color:var(--emerald-text);">${faNum(order.amountToman)} تومان</div>
     </div>
     <div style="display:grid;gap:9px;">
-      <button class="btn btn-emerald btn-full" id="sbxSuccessBtn"><span class="material-symbols-rounded">verified</span>تکمیل پرداخت موفق و فعال‌سازی VIP</button>
-      <button class="btn btn-danger btn-full" id="sbxCancelBtn">انصراف از پرداخت</button>
+      <button type="button" class="btn btn-emerald btn-full" id="sbxSuccessBtn"><span class="material-symbols-rounded">verified</span>تکمیل پرداخت موفق و فعال‌سازی VIP</button>
+      <button type="button" class="btn btn-danger btn-full" id="sbxCancelBtn">انصراف از پرداخت</button>
     </div>
   `);
 
-  $('#sbxSuccessBtn').addEventListener('click', async (e) => {
-    e.currentTarget.disabled = true;
+  const setBothDisabled = (disabled) => {
+    const s = $('#sbxSuccessBtn');
+    const c = $('#sbxCancelBtn');
+    if (s) s.disabled = disabled;
+    if (c) c.disabled = disabled;
+  };
+
+  $('#sbxSuccessBtn').addEventListener('click', async () => {
+    if ($('#sbxSuccessBtn')?.disabled) return;
+    setBothDisabled(true);
     try {
       const res = await api('/api/payment/sandbox-complete', { method: 'POST', body: JSON.stringify({ orderId: order.orderId, success: true }) });
       closeSheet();
@@ -3134,13 +3355,19 @@ function openSandboxGatewaySheet(order) {
       await bootstrapApp();
     } catch (err) {
       showToast(err.message, 'error');
-      e.currentTarget.disabled = false;
+      setBothDisabled(false);
     }
   });
   $('#sbxCancelBtn').addEventListener('click', async () => {
-    await api('/api/payment/sandbox-complete', { method: 'POST', body: JSON.stringify({ orderId: order.orderId, success: false }) }).catch(() => {});
-    closeSheet();
-    showToast('پرداخت لغو شد.', 'error');
+    if ($('#sbxCancelBtn')?.disabled) return;
+    setBothDisabled(true);
+    try {
+      await api('/api/payment/sandbox-complete', { method: 'POST', body: JSON.stringify({ orderId: order.orderId, success: false }) }).catch(() => {});
+      closeSheet();
+      showToast('پرداخت لغو شد.', 'error');
+    } finally {
+      setBothDisabled(false);
+    }
   });
 }
 
@@ -3261,7 +3488,7 @@ function renderAdminOverviewTab(d) {
     </div>
 
     <div class="section-head"><h2>آخرین تراکنش‌ها</h2></div>
-    ${d.recentPayments.length ? d.recentPayments.map(p => `
+    ${(Array.isArray(d.recentPayments) ? d.recentPayments : []).length ? d.recentPayments.map(p => `
       <div class="admin-list-item">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <strong style="font-size:0.83rem;">${esc(p.userName)} (${esc(p.userPhone)})</strong>
@@ -3416,14 +3643,18 @@ async function renderAdminQuestionsTab() {
   loadAdminQuestionsPage();
 }
 
+let adminQReqId = 0;
+
 async function loadAdminQuestionsPage() {
   const area = $('#admQListArea');
   if (!area) return;
+  const reqId = ++adminQReqId;
   const aq = state.adminQ;
   try {
     const params = new URLSearchParams({ page: String(aq.page), limit: String(aq.limit), subjectId: aq.subjectId });
     if (aq.search.trim()) params.set('search', aq.search.trim());
     const res = await api(`/api/admin/questions?${params.toString()}`);
+    if (reqId !== adminQReqId) return;
     aq.items = res.items || [];
     aq.pagination = res.pagination || { page: 1, total: 0, totalPages: 1 };
 
@@ -3500,6 +3731,7 @@ async function loadAdminQuestionsPage() {
     $('#admQPrev', area)?.addEventListener('click', () => { aq.page--; loadAdminQuestionsPage(); });
     $('#admQNext', area)?.addEventListener('click', () => { aq.page++; loadAdminQuestionsPage(); });
   } catch (err) {
+    if (reqId !== adminQReqId) return;
     area.innerHTML = `<div class="empty-state"><p>${esc(err.message)}</p></div>`;
   }
 }
@@ -3584,6 +3816,14 @@ async function renderAdminLessonsTab() {
       });
     }));
   } catch (err) {
+    body.innerHTML = `
+      <div class="empty-state">
+        <span class="material-symbols-rounded">error_outline</span>
+        <p>${esc(err.message || 'خطا در بارگذاری درسنامه‌ها')}</p>
+        <button type="button" class="btn btn-primary" id="admLessonsRetryBtn" style="margin-top:10px;">تلاش مجدد</button>
+      </div>
+    `;
+    $('#admLessonsRetryBtn', body)?.addEventListener('click', renderAdminLessonsTab);
     showToast(err.message, 'error');
   }
 }
@@ -3591,13 +3831,14 @@ async function renderAdminLessonsTab() {
 async function renderAdminUsersTab(d) {
   const body = $('#adminTabBody');
   const au = state.adminU;
+  const adminCodes = Array.isArray(d.adminCodes) ? d.adminCodes : [];
   body.innerHTML = `
     <div class="reader-box" style="margin-bottom:12px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
         <strong style="font-size:0.86rem;">🔑 کدهای بازکردن پنل ادمین</strong>
         <button class="pill-btn install-btn" id="admNewCodeBtn">+ ساخت کد</button>
       </div>
-      ${d.adminCodes.map(c => `
+      ${adminCodes.length ? adminCodes.map(c => `
         <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:12px;background:var(--bg-surface-2);margin-bottom:6px;">
           <div>
             <code dir="ltr" style="font-weight:900;color:var(--emerald-text);">${esc(c.code)}</code>
@@ -3605,7 +3846,7 @@ async function renderAdminUsersTab(d) {
           </div>
           <button class="icon-btn small" style="color:var(--rose-text);" data-del-code="${esc(c.code)}"><span class="material-symbols-rounded" style="font-size:16px;">delete</span></button>
         </div>
-      `).join('')}
+      `).join('') : '<div style="font-size:0.75rem;color:var(--text-muted);">کد ادمینی ثبت نشده است.</div>'}
     </div>
 
     <div class="search-bar-row">
@@ -3640,14 +3881,18 @@ async function renderAdminUsersTab(d) {
   loadAdminUsersPage();
 }
 
+let adminUReqId = 0;
+
 async function loadAdminUsersPage() {
   const area = $('#admUListArea');
   if (!area) return;
+  const reqId = ++adminUReqId;
   const au = state.adminU;
   try {
     const params = new URLSearchParams({ page: String(au.page), limit: String(au.limit) });
     if (au.search.trim()) params.set('search', au.search.trim());
     const res = await api(`/api/admin/users?${params.toString()}`);
+    if (reqId !== adminUReqId) return;
     au.items = res.items || [];
     au.pagination = res.pagination || { page: 1, total: 0, totalPages: 1 };
 
@@ -3665,35 +3910,82 @@ async function loadAdminUsersPage() {
             </div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <button class="pill-btn" style="background:var(--amber-soft);color:var(--amber-text);" data-grant-vip="${esc(u.id)}" data-days="30">+۳۰ روز VIP</button>
-            ${u.isVip && !u.isAdmin ? `<button class="pill-btn" style="background:var(--rose-soft);color:var(--rose-text);" data-grant-vip="${esc(u.id)}" data-days="0">لغو VIP</button>` : ''}
-            <button class="pill-btn" style="background:var(--emerald-soft);color:var(--emerald-text);" data-toggle-role="${esc(u.id)}" data-next-role="${u.isAdmin ? 'user' : 'admin'}">${u.isAdmin ? 'لغو ادمین' : 'ارتقا به ادمین'}</button>
+            <button type="button" class="pill-btn" style="background:var(--amber-soft);color:var(--amber-text);" data-grant-vip="${esc(u.id)}" data-days="30">+۳۰ روز VIP</button>
+            ${u.isVip && !u.isAdmin ? `<button type="button" class="pill-btn" style="background:var(--rose-soft);color:var(--rose-text);" data-grant-vip="${esc(u.id)}" data-days="0">لغو VIP</button>` : ''}
+            <button type="button" class="pill-btn" style="background:var(--emerald-soft);color:var(--emerald-text);" data-toggle-role="${esc(u.id)}" data-next-role="${u.isAdmin ? 'user' : 'admin'}">${u.isAdmin ? 'لغو ادمین' : 'ارتقا به ادمین'}</button>
           </div>
         </div>
       `).join('')}
       <div class="pagination-bar">
-        <button class="btn btn-ghost" style="padding:7px 12px;font-size:0.75rem;" id="admUPrev" ${au.pagination.page <= 1 ? 'disabled' : ''}>قبلی</button>
+        <button type="button" class="btn btn-ghost" style="padding:7px 12px;font-size:0.75rem;" id="admUPrev" ${au.pagination.page <= 1 ? 'disabled' : ''}>قبلی</button>
         <span>صفحه ${faNum(au.pagination.page)} از ${faNum(au.pagination.totalPages)} (${faNum(au.pagination.total)} کاربر)</span>
-        <button class="btn btn-ghost" style="padding:7px 12px;font-size:0.75rem;" id="admUNext" ${au.pagination.page >= au.pagination.totalPages ? 'disabled' : ''}>بعدی</button>
+        <button type="button" class="btn btn-ghost" style="padding:7px 12px;font-size:0.75rem;" id="admUNext" ${au.pagination.page >= au.pagination.totalPages ? 'disabled' : ''}>بعدی</button>
       </div>
     `;
 
     $$('[data-grant-vip]', area).forEach(btn => btn.addEventListener('click', async () => {
+      const userId = btn.dataset.grantVip;
       const days = Number(btn.dataset.days);
-      await api(`/api/admin/users/${btn.dataset.grantVip}`, { method: 'PATCH', body: JSON.stringify({ grantVipDays: days }) });
-      showToast(days > 0 ? `${faNum(days)} روز VIP شارژ شد.` : 'اشتراک VIP لغو شد.', 'success');
-      loadAdminUsersPage();
+      const targetUser = au.items.find(x => String(x.id) === String(userId));
+      const doUpdate = async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/admin/users/${encodeURIComponent(userId)}`, { method: 'PATCH', body: JSON.stringify({ grantVipDays: days }) });
+          showToast(days > 0 ? `${faNum(days)} روز VIP شارژ شد.` : 'اشتراک VIP لغو شد.', 'success');
+          loadAdminUsersPage();
+        } catch (err) {
+          showToast(err.message || 'خطا در بروزرسانی اشتراک VIP.', 'error');
+        } finally {
+          if (btn && document.contains(btn)) btn.disabled = false;
+        }
+      };
+      if (days === 0) {
+        openConfirmSheet({
+          title: 'لغو اشتراک VIP',
+          message: 'آیا از لغو اشتراک VIP این کاربر مطمئن هستید؟',
+          previewText: targetUser ? `${targetUser.name} (${targetUser.phone})` : String(userId),
+          confirmText: 'بله، لغو شود',
+          danger: true,
+          onConfirm: async () => {
+            await api(`/api/admin/users/${encodeURIComponent(userId)}`, { method: 'PATCH', body: JSON.stringify({ grantVipDays: 0 }) });
+            showToast('اشتراک VIP لغو شد.', 'success');
+            loadAdminUsersPage();
+          }
+        });
+        return;
+      }
+      await doUpdate();
     }));
-    $$('[data-toggle-role]', area).forEach(btn => btn.addEventListener('click', async () => {
-      try {
-        await api(`/api/admin/users/${btn.dataset.toggleRole}`, { method: 'PATCH', body: JSON.stringify({ role: btn.dataset.nextRole }) });
-        showToast('نقش کاربری تغییر یافت.', 'success');
-        loadAdminUsersPage();
-      } catch (err) { showToast(err.message, 'error'); }
+
+    $$('[data-toggle-role]', area).forEach(btn => btn.addEventListener('click', () => {
+      const userId = btn.dataset.toggleRole;
+      const nextRole = btn.dataset.nextRole;
+      const targetUser = au.items.find(x => String(x.id) === String(userId));
+      openConfirmSheet({
+        title: nextRole === 'admin' ? 'ارتقا به ادمین' : 'لغو دسترسی ادمین',
+        message: nextRole === 'admin'
+          ? 'آیا مطمئن هستید که می‌خواهید به این کاربر دسترسی ادمین بدهید؟'
+          : 'آیا از لغو دسترسی مدیریت این کاربر مطمئن هستید؟',
+        previewText: targetUser ? `${targetUser.name} (${targetUser.phone})` : String(userId),
+        confirmText: nextRole === 'admin' ? 'تایید ارتقا' : 'لغو ادمین',
+        danger: nextRole !== 'admin',
+        onConfirm: async () => {
+          btn.disabled = true;
+          try {
+            await api(`/api/admin/users/${encodeURIComponent(userId)}`, { method: 'PATCH', body: JSON.stringify({ role: nextRole }) });
+            showToast('نقش کاربری تغییر یافت.', 'success');
+            loadAdminUsersPage();
+          } finally {
+            if (btn && document.contains(btn)) btn.disabled = false;
+          }
+        }
+      });
     }));
+
     $('#admUPrev', area)?.addEventListener('click', () => { au.page--; loadAdminUsersPage(); });
     $('#admUNext', area)?.addEventListener('click', () => { au.page++; loadAdminUsersPage(); });
   } catch (err) {
+    if (reqId !== adminUReqId) return;
     area.innerHTML = `<div class="empty-state"><p>${esc(err.message)}</p></div>`;
   }
 }
@@ -3892,13 +4184,20 @@ function renderAdminSettingsTab(d) {
     `);
     $('#newCouponForm').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const submitBtn = e.target.querySelector('button[type="submit"]');
+      if (submitBtn?.disabled) return;
+      if (submitBtn) submitBtn.disabled = true;
       const fd = new FormData(e.target);
       try {
         const res = await api('/api/admin/coupons', { method: 'POST', body: JSON.stringify({ code: fd.get('code'), percent: Number(fd.get('percent')), label: fd.get('label') }) });
         closeSheet();
         showToast(res.message, 'success');
         renderAdmin();
-      } catch (err) { showToast(err.message, 'error'); }
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        if (submitBtn && document.contains(submitBtn)) submitBtn.disabled = false;
+      }
     });
   });
 
@@ -3920,13 +4219,20 @@ function renderAdminSettingsTab(d) {
 
   $('#admMetaForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    if (submitBtn?.disabled) return;
+    if (submitBtn) submitBtn.disabled = true;
     const fd = new FormData(e.target);
     try {
       const res = await api('/api/admin/meta', { method: 'PATCH', body: JSON.stringify({ appName: fd.get('appName'), examCycle: Number(fd.get('examCycle')), examDate: fd.get('examDate') }) });
       state.meta = res.meta;
       showToast(res.message, 'success');
       updateHeaderAndNav();
-    } catch (err) { showToast(err.message, 'error'); }
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      if (submitBtn && document.contains(submitBtn)) submitBtn.disabled = false;
+    }
   });
 }
 
@@ -3990,6 +4296,9 @@ function openQuestionFormSheet(existingQ) {
 
   $('#qForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    if (submitBtn?.disabled) return;
+    if (submitBtn) submitBtn.disabled = true;
     const fd = new FormData(e.target);
     const body = {
       subjectId: fd.get('subjectId'),
@@ -4008,14 +4317,18 @@ function openQuestionFormSheet(existingQ) {
     };
     try {
       const res = isEdit
-        ? await api(`/api/admin/questions/${q.id}`, { method: 'PUT', body: JSON.stringify(body) })
+        ? await api(`/api/admin/questions/${encodeURIComponent(q.id)}`, { method: 'PUT', body: JSON.stringify(body) })
         : await api('/api/admin/questions', { method: 'POST', body: JSON.stringify(body) });
       closeSheet();
       showToast(res.message, 'success');
       bootstrapApp({ silent: true });
       if (state.adminTab === 'questions') loadAdminQuestionsPage();
       else renderAdmin();
-    } catch (err) { showToast(err.message, 'error'); }
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      if (submitBtn && document.contains(submitBtn)) submitBtn.disabled = false;
+    }
   });
 }
 
@@ -4040,6 +4353,9 @@ function parseCsvRfc4180(text) {
       else if (ch === '\n') { row.push(cur); rows.push(row); row = []; cur = ''; }
       else cur += ch;
     }
+  }
+  if (inQuotes) {
+    throw new Error('نقل‌قول (") در انتهای فایل CSV بسته نشده است.');
   }
   if (cur.length > 0 || row.length > 0) { row.push(cur); rows.push(row); }
   if (rows.length < 2) return [];
@@ -4071,6 +4387,10 @@ function downloadTextFile(filename, text, mime = 'text/plain;charset=utf-8', opt
 
 function openBulkImportSheet() {
   const importer = window.ResiProImporter;
+  if (!importer || typeof importer.analyzeQuestionsBatch !== 'function' || typeof importer.parseJsonQuestionsText !== 'function' || typeof importer.chunkQuestionsForUpload !== 'function') {
+    showToast('ماژول ایمپورت سوالات بارگذاری نشده است؛ صفحه را رفرش کنید.', 'error');
+    return;
+  }
   const validSubjectIds = new Set((state.subjects || []).map(s => s.id));
   const subjectNameMap = new Map((state.subjects || []).map(s => [s.id, s.name]));
 
@@ -4084,7 +4404,9 @@ function openBulkImportSheet() {
     fallbackSubjectId: '',
     activeFilter: 'all', // 'all' | 'ready' | 'fixed' | 'invalid' | 'duplicate'
     visibleLimit: 50,
-    isUploading: false
+    isUploading: false,
+    completed: false,
+    uploadGen: 0
   };
 
   const subjectOptionsHtml = (state.subjects || [])
@@ -4406,7 +4728,10 @@ function openBulkImportSheet() {
       }
     });
 
-    if (s.ready > 0) {
+    if (bulkState.completed) {
+      startBtn.disabled = true;
+      startLabel.textContent = 'ایمپورت این بسته انجام شد (فایل یا متن جدید وارد کنید)';
+    } else if (s.ready > 0) {
       startBtn.disabled = bulkState.isUploading;
       startLabel.textContent = s.invalid > 0
         ? `ایمپورت ${faNum(s.ready)} سوال معتبر (نادیده‌گرفتن ${faNum(s.invalid)} ردیف خطادار)`
@@ -4419,12 +4744,22 @@ function openBulkImportSheet() {
     }
   }
 
+  function setBulkEditControlsDisabled(disabled) {
+    ['#bulkFileInput', '#bulkJsonArea', '#analyzePasteBtn', '#bulkFallbackSubject'].forEach((sel) => {
+      const el = $(sel);
+      if (el) el.disabled = disabled;
+    });
+    $$('[data-idx-base]').forEach((b) => { b.disabled = disabled; });
+  }
+
   function loadRawText(rawText, label, isCsv) {
+    if (bulkState.isUploading) return;
     bulkState.sourceLabel = label;
     bulkState.parseError = null;
     bulkState.parseNotices = [];
     bulkState.activeFilter = 'all';
     bulkState.visibleLimit = 50;
+    bulkState.completed = false;
 
     if (isCsv) {
       try {
@@ -4502,9 +4837,18 @@ function openBulkImportSheet() {
     });
   });
 
+  const MAX_BULK_FILE_BYTES = 10 * 1024 * 1024;
   $('#bulkFileInput').addEventListener('change', async (e) => {
+    if (bulkState.isUploading) return;
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_BULK_FILE_BYTES) {
+      bulkState.rawItems = null;
+      bulkState.parseError = 'حجم فایل انتخابی بیش از سقف مجاز (۱۰ مگابایت) است.';
+      renderDiagnostics();
+      e.target.value = '';
+      return;
+    }
     try {
       const text = await file.text();
       loadRawText(text, file.name, file.name.toLowerCase().endsWith('.csv'));
@@ -4516,6 +4860,7 @@ function openBulkImportSheet() {
   });
 
   $('#analyzePasteBtn').addEventListener('click', () => {
+    if (bulkState.isUploading) return;
     const raw = $('#bulkJsonArea').value;
     if (!raw.trim()) return showToast('ابتدا متن JSON را در کادر وارد کنید.', 'error');
     loadRawText(raw, 'متن جای‌گذاری‌شده', false);
@@ -4523,9 +4868,11 @@ function openBulkImportSheet() {
 
   let pasteTimer = null;
   $('#bulkJsonArea').addEventListener('input', () => {
+    if (bulkState.isUploading) return;
     clearTimeout(pasteTimer);
     pasteTimer = setTimeout(() => {
-      const raw = $('#bulkJsonArea').value.trim();
+      if (bulkState.isUploading) return;
+      const raw = $('#bulkJsonArea')?.value.trim() || '';
       if (raw.length > 10) {
         loadRawText(raw, 'متن جای‌گذاری‌شده', false);
       }
@@ -4533,65 +4880,108 @@ function openBulkImportSheet() {
   });
 
   $('#startBulkBtn').addEventListener('click', async () => {
+    if (bulkState.isUploading || bulkState.completed) return;
     if (!bulkState.analysis || bulkState.analysis.validQuestions.length === 0) {
       return showToast('هیچ سوال معتبری برای ارسال وجود ندارد.', 'error');
     }
 
+    const myGen = ++bulkState.uploadGen;
+    const capturedFallbackSubjectId = bulkState.fallbackSubjectId;
     const toUpload = bulkState.analysis.validQuestions.map(v => v.question);
     const chunks = importer.chunkQuestionsForUpload(toUpload, { maxItems: 100, maxBytes: 1500000 });
     const btn = $('#startBulkBtn');
-    bulkState.isUploading = true;
-    state.bulkUploadActive = true;
-    btn.disabled = true;
-
     const progWrap = $('#bulkProgressWrap');
     const errBox = $('#bulkServerErrors');
-    progWrap.classList.remove('hidden');
-    errBox.classList.add('hidden');
-    errBox.innerHTML = '';
+    const startLabel = $('#startBulkLabel');
+
+    bulkState.isUploading = true;
+    state.bulkUploadActive = true;
+    if (btn) btn.disabled = true;
+    setBulkEditControlsDisabled(true);
+
+    if (progWrap) progWrap.classList.remove('hidden');
+    if (errBox) {
+      errBox.classList.add('hidden');
+      errBox.innerHTML = '';
+    }
 
     let totalAdded = 0;
     let totalDup = bulkState.analysis.summary.duplicatesInFile;
     let totalInvalid = bulkState.analysis.summary.invalid;
     let chunkFailures = 0;
+    let abortedByClose = false;
     const serverErrors = [];
 
-    for (let c = 0; c < chunks.length; c++) {
-      const slice = chunks[c];
-      $('#bulkProgLabel').textContent = `ارسال بسته ${faNum(c + 1)} از ${faNum(chunks.length)} (${faNum(slice.length)} سوال)...`;
-      try {
-        const res = await api('/api/admin/questions/bulk', {
-          method: 'POST',
-          body: JSON.stringify({
-            questions: slice,
-            indexBase: '0',
-            fallbackSubjectId: bulkState.fallbackSubjectId
-          })
-        });
-        totalAdded += res.added || 0;
-        totalDup += res.skippedDuplicates || 0;
-        totalInvalid += res.invalidCount || 0;
-        if (Array.isArray(res.rowErrors) && res.rowErrors.length) {
-          res.rowErrors.forEach(re => serverErrors.push(`بسته ${c + 1} · ردیف ${re.rowNumber}: ${re.reason}`));
-        } else if (Array.isArray(res.errors) && res.errors.length) {
-          res.errors.forEach(eMsg => serverErrors.push(`بسته ${c + 1}: ${eMsg}`));
+    try {
+      for (let c = 0; c < chunks.length; c++) {
+        if (myGen !== bulkState.uploadGen || (progWrap && !document.contains(progWrap))) {
+          abortedByClose = true;
+          break;
         }
-      } catch (err) {
-        chunkFailures++;
-        serverErrors.push(`خطای ارسال بسته ${c + 1}: ${err.message}`);
+        const slice = chunks[c];
+        const progLbl = $('#bulkProgLabel');
+        if (progLbl) progLbl.textContent = `ارسال بسته ${faNum(c + 1)} از ${faNum(chunks.length)} (${faNum(slice.length)} سوال)...`;
+        try {
+          const res = await api('/api/admin/questions/bulk', {
+            method: 'POST',
+            body: JSON.stringify({
+              questions: slice,
+              indexBase: '0',
+              fallbackSubjectId: capturedFallbackSubjectId
+            })
+          });
+          totalAdded += res.added || 0;
+          totalDup += res.skippedDuplicates || 0;
+          totalInvalid += res.invalidCount || 0;
+          if (Array.isArray(res.rowErrors) && res.rowErrors.length) {
+            res.rowErrors.forEach(re => serverErrors.push(`بسته ${c + 1} · ردیف ${re.rowNumber}: ${re.reason}`));
+          } else if (Array.isArray(res.errors) && res.errors.length) {
+            res.errors.forEach(eMsg => serverErrors.push(`بسته ${c + 1}: ${eMsg}`));
+          }
+        } catch (err) {
+          chunkFailures++;
+          serverErrors.push(`خطای ارسال بسته ${c + 1}: ${err.message}`);
+        }
+        const pct = Math.round(((c + 1) / chunks.length) * 100);
+        const pctEl = $('#bulkProgPct');
+        const fillEl = $('#bulkProgFill');
+        const repEl = $('#bulkProgReport');
+        if (pctEl) pctEl.textContent = `${pct}%`;
+        if (fillEl) fillEl.style.width = `${pct}%`;
+        if (repEl) {
+          repEl.innerHTML = `ثبت‌شده در دیتابیس: <strong>${faNum(totalAdded)}</strong> · تکراری ردشده: <strong>${faNum(totalDup)}</strong> · نامعتبر: <strong>${faNum(totalInvalid)}</strong>`;
+        }
       }
-      const pct = Math.round(((c + 1) / chunks.length) * 100);
-      $('#bulkProgPct').textContent = `${pct}%`;
-      $('#bulkProgFill').style.width = `${pct}%`;
-      $('#bulkProgReport').innerHTML = `ثبت‌شده در دیتابیس: <strong>${faNum(totalAdded)}</strong> · تکراری ردشده: <strong>${faNum(totalDup)}</strong> · نامعتبر: <strong>${faNum(totalInvalid)}</strong>`;
+    } finally {
+      bulkState.isUploading = false;
+      state.bulkUploadActive = false;
+      if (progWrap && document.contains(progWrap)) {
+        setBulkEditControlsDisabled(false);
+      }
     }
 
-    bulkState.isUploading = false;
-    state.bulkUploadActive = false;
-    btn.disabled = false;
-    $('#bulkProgLabel').textContent = totalAdded > 0 ? 'ایمپورت با موفقیت تکمیل شد' : 'ایمپورت به پایان رسید';
+    if (abortedByClose) {
+      if (totalAdded > 0) {
+        showToast(`${faNum(totalAdded)} سوال پیش از بستن پنجره ثبت شد.`, 'info');
+        bootstrapApp({ silent: true });
+      }
+      return;
+    }
 
-    if (serverErrors.length > 0) {
+    if (totalAdded > 0 || (chunkFailures === 0 && serverErrors.length === 0)) {
+      bulkState.completed = true;
+      if (btn && document.contains(btn)) btn.disabled = true;
+      if (startLabel && document.contains(startLabel)) {
+        startLabel.textContent = 'ایمپورت این بسته انجام شد (فایل یا متن جدید وارد کنید)';
+      }
+    } else if (btn && document.contains(btn)) {
+      btn.disabled = false;
+    }
+
+    const finalLbl = $('#bulkProgLabel');
+    if (finalLbl) finalLbl.textContent = totalAdded > 0 ? 'ایمپورت با موفقیت تکمیل شد' : 'ایمپورت به پایان رسید';
+
+    if (serverErrors.length > 0 && errBox && document.contains(errBox)) {
       errBox.classList.remove('hidden');
       errBox.innerHTML = serverErrors.slice(0, 12).map(e => `<div>• ${esc(e)}</div>`).join('');
     }
@@ -4641,6 +5031,9 @@ function openLessonFormSheet(existingL) {
 
   $('#lForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    if (submitBtn?.disabled) return;
+    if (submitBtn) submitBtn.disabled = true;
     const fd = new FormData(e.target);
     const body = {
       subjectId: fd.get('subjectId'), title: fd.get('title'), subtopic: fd.get('subtopic'),
@@ -4651,13 +5044,17 @@ function openLessonFormSheet(existingL) {
     };
     try {
       const res = isEdit
-        ? await api(`/api/admin/lessons/${l.id}`, { method: 'PUT', body: JSON.stringify(body) })
+        ? await api(`/api/admin/lessons/${encodeURIComponent(l.id)}`, { method: 'PUT', body: JSON.stringify(body) })
         : await api('/api/admin/lessons', { method: 'POST', body: JSON.stringify(body) });
       closeSheet();
       showToast(res.message, 'success');
       bootstrapApp({ silent: true });
       renderAdminLessonsTab();
-    } catch (err) { showToast(err.message, 'error'); }
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      if (submitBtn && document.contains(submitBtn)) submitBtn.disabled = false;
+    }
   });
 }
 
@@ -4672,13 +5069,20 @@ function openCreateAdminCodeSheet() {
   `);
   $('#newCodeForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    if (submitBtn?.disabled) return;
+    if (submitBtn) submitBtn.disabled = true;
     const fd = new FormData(e.target);
     try {
       const res = await api('/api/admin/codes', { method: 'POST', body: JSON.stringify({ label: fd.get('label'), code: fd.get('code'), maxUses: Number(fd.get('maxUses')) }) });
       closeSheet();
       showToast(res.message, 'success');
       renderAdmin();
-    } catch (err) { showToast(err.message, 'error'); }
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      if (submitBtn && document.contains(submitBtn)) submitBtn.disabled = false;
+    }
   });
 }
 
@@ -4833,8 +5237,12 @@ async function init() {
 
   const params = new URLSearchParams(window.location.search);
   if (params.get('payment') === 'success') {
-    launchConfetti();
-    showToast(`پرداخت موفق بود و اشتراک VIP فعال شد! (رهگیری: ${params.get('ref') || ''})`, 'success');
+    if (state.user?.isVip) {
+      launchConfetti();
+      showToast(`پرداخت موفق بود و اشتراک VIP فعال شد! (رهگیری: ${params.get('ref') || ''})`, 'success');
+    } else {
+      showToast('در حال بررسی وضعیت پرداخت و فعال‌سازی اشتراک...', 'info');
+    }
     history.replaceState({}, '', '/');
   } else if (params.get('payment') === 'failed') {
     showToast('تراکنش پرداخت ناموفق بود یا لغو شد.', 'error');

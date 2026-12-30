@@ -1,4 +1,4 @@
-const CACHE_NAME = 'resipro-v18-cache';
+const CACHE_NAME = 'resipro-v19-cache';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -36,14 +36,20 @@ const STATIC_ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
-      await Promise.allSettled(
+      const results = await Promise.allSettled(
         STATIC_ASSETS.map(async (asset) => {
           const res = await fetch(asset, { cache: 'reload' });
-          if (res && res.ok) {
-            await cache.put(asset, res);
+          if (!res || !res.ok) {
+            throw new Error(`HTTP ${res ? res.status : 'NO_RESPONSE'} for ${asset}`);
           }
+          await cache.put(asset, res);
         })
       );
+      results.forEach((r, idx) => {
+        if (r.status === 'rejected') {
+          console.warn('[sw] precache failed:', STATIC_ASSETS[idx], r.reason?.message || r.reason);
+        }
+      });
     })
   );
   // Do NOT call skipWaiting() unconditionally: wait for explicit user-triggered SKIP_WAITING message

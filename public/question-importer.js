@@ -71,10 +71,15 @@
   }
 
   function computeNormalizedStemKey(subjectId, stem) {
-    const norm = String(stem || '')
-      .replace(/[\u200c\u200f\s]+/g, ' ')
+    const norm = toAsciiDigits(stem || '')
+      .replace(/\uFEFF/g, '')
       .replace(/ي/g, 'ی')
       .replace(/ك/g, 'ک')
+      .replace(/ة/g, 'ه')
+      .replace(/ؤ/g, 'و')
+      .replace(/إ|أ|آ/g, 'ا')
+      .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+      .replace(/[\u200c\u200f\s]+/g, '')
       .replace(/[؟?.,،؛:;()[\]«»"']/g, '')
       .trim()
       .toLowerCase();
@@ -152,6 +157,10 @@
 
   function describeJsonSyntaxError(text, err) {
     const msg = String(err?.message || 'فرمت JSON نامعتبر است.');
+    const lcMatch = msg.match(/line\s+(\d+)\s+column\s+(\d+)/i);
+    if (lcMatch) {
+      return `خطای ساختاری JSON در خط ${lcMatch[1]}، ستون ${lcMatch[2]}: ${msg}`;
+    }
     const posMatch = msg.match(/position\s+(\d+)/i);
     if (posMatch) {
       const pos = Number(posMatch[1]);
@@ -690,8 +699,11 @@
 
     // 2. Stem
     const stemPicked = pickField(raw, ['stem', 'question', 'questionText', 'question_text', 'text', 'body', 'prompt', 'صورت_سوال', 'سوال', 'متن_سوال']);
-    const stem = stemPicked.value !== undefined ? String(stemPicked.value).trim() : '';
-    if (stem.length < 5) {
+    const stemIsScalar = typeof stemPicked.value === 'string' || typeof stemPicked.value === 'number';
+    const stem = stemIsScalar ? String(stemPicked.value).trim() : '';
+    if (stemPicked.value !== undefined && !stemIsScalar) {
+      errors.push('مقدار صورت سوال (stem) باید متن باشد و نمی‌تواند آبجکت یا آرایه باشد.');
+    } else if (stem.length < 5) {
       errors.push(stem.length === 0 ? 'متن صورت سوال (stem) خالی است.' : 'متن صورت سوال کوتاه‌تر از ۵ کاراکتر است.');
     } else if (stemPicked.key && stemPicked.key !== 'stem') {
       fixes.push(`فیلد «${stemPicked.key}» به stem نگاشت شد`);
@@ -732,6 +744,25 @@
     const expPicked = pickField(raw, ['explanation', 'solution', 'rationale', 'پاسخ_تشریحی', 'توضیح', 'تشریح']);
     const trapPicked = pickField(raw, ['trapNote', 'trap_note', 'trap', 'pearl', 'نکته', 'تله', 'تله_طراح']);
     const imgPicked = pickField(raw, ['imageUrl', 'image_url', 'image', 'تصویر']);
+    const rawImageUrl = imgPicked.value !== undefined && typeof imgPicked.value !== 'object' ? String(imgPicked.value).trim() : '';
+    let safeImageUrl = '';
+    if (rawImageUrl) {
+      const isRelativeSafe = /^\/(?!\/)/.test(rawImageUrl);
+      let isHttpSafe = false;
+      if (!isRelativeSafe) {
+        try {
+          const parsedUrl = new URL(rawImageUrl);
+          isHttpSafe = parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:';
+        } catch {
+          isHttpSafe = false;
+        }
+      }
+      if (isRelativeSafe || isHttpSafe) {
+        safeImageUrl = rawImageUrl;
+      } else {
+        errors.push('آدرس تصویر (imageUrl) باید با https://، http:// یا مسیر نسبی / شروع شود.');
+      }
+    }
     const rawDifficultyVal = pickField(raw, ['difficulty', 'level', 'سختی']).value
       ?? (raw.taxonomy && typeof raw.taxonomy === 'object' ? raw.taxonomy.difficulty : undefined);
     const diffParsed = parseDifficulty(rawDifficultyVal);
@@ -773,7 +804,7 @@
       correctIndex: parsedCorr.index,
       explanation: formattedExp.text,
       trapNote: extractedTrap,
-      imageUrl: imgPicked.value !== undefined && typeof imgPicked.value !== 'object' ? String(imgPicked.value).trim() : '',
+      imageUrl: safeImageUrl,
       isVip: vipParsed.value,
       cycle54Tag: c54Parsed.value,
       conceptIds: extractedConceptIds
@@ -857,8 +888,10 @@
     let current = [];
     let currentBytes = 64;
 
+    const utf8Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
     for (const q of questions) {
-      const size = JSON.stringify(q).length * 2 + 16; // conservative UTF-8 estimate
+      const serialized = JSON.stringify(q);
+      const size = (utf8Encoder ? utf8Encoder.encode(serialized).length : serialized.length * 3) + 16;
       if (current.length > 0 && (current.length >= maxItems || currentBytes + size > maxBytes)) {
         chunks.push(current);
         current = [];

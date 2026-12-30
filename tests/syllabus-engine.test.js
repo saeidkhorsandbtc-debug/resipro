@@ -66,6 +66,9 @@ test('closed-set routing maps internal -> INT+CARD and biostats -> EPID+STAT', (
   assert.deepEqual(getRoutedSubjectCodes('internal'), ['INT', 'CARD']);
   assert.deepEqual(getRoutedSubjectCodes('biostats'), ['EPID', 'STAT']);
   assert.deepEqual(getRoutedSubjectCodes('pediatrics'), ['PED']);
+  assert.equal(getRoutedSubjectCodes('toString').length, 19);
+  assert.equal(getRoutedSubjectCodes('constructor', 'constructor').length, 19);
+  assert.equal(getRoutedSubjectCodes('__proto__').length, 19);
 });
 
 test('autoTagRecordClosedSet enforces locked concept_id set and 0.85 confidence threshold', () => {

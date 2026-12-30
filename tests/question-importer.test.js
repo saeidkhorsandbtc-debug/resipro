@@ -162,3 +162,84 @@ test('analyzeQuestionsBatch maps internal subspecialties and extracts structured
   assert.equal(batch.validQuestions[1].question.correctIndex, 0);
 });
 
+test('mixed correct_options (1-based) and correctIndex (0-based) batch keeps 0-based index detection', () => {
+  const batch = importer.analyzeQuestionsBatch([
+    {
+      subjectId: 'internal',
+      stem: 'سوال اول با آرایه یک‌مبنایی؟',
+      options: ['الف', 'ب', 'ج', 'د'],
+      correct_options: [4]
+    },
+    {
+      subjectId: 'internal',
+      stem: 'سوال دوم با ایندکس صفرمبنایی؟',
+      options: ['الف', 'ب', 'ج', 'د'],
+      correctIndex: 2
+    }
+  ], { validSubjectIds: VALID_SUBJECTS });
+  assert.equal(batch.effectiveIndexBase, '0');
+  assert.equal(batch.validQuestions[0].question.correctIndex, 3);
+  assert.equal(batch.validQuestions[1].question.correctIndex, 2);
+});
+
+test('rejects unsafe imageUrl schemes, object/array stems, and catches Persian/Arabic duplicate stems', () => {
+  const batch = importer.analyzeQuestionsBatch([
+    {
+      subjectId: 'internal',
+      stem: 'بیمار با آسم و ویزینگ مراجعه کرده است. اقدام اول؟',
+      options: ['الف', 'ب', 'ج', 'د'],
+      correctIndex: 0,
+      imageUrl: 'javascript:alert(1)'
+    },
+    {
+      subjectId: 'internal',
+      stem: 'بیمار با درد شکم حاد مراجعه کرده است. اقدام اول؟',
+      options: ['الف', 'ب', 'ج', 'د'],
+      correctIndex: 0,
+      imageUrl: 'data:text/html,<script>alert(1)</script>'
+    },
+    {
+      subjectId: 'internal',
+      stem: { bad: 'object' },
+      options: ['الف', 'ب', 'ج', 'د'],
+      correctIndex: 0
+    },
+    {
+      subjectId: 'internal',
+      stem: 'آیا دوز ۲۵۰ میلی‌گرم مؤثر است؟',
+      options: ['الف', 'ب', 'ج', 'د'],
+      correctIndex: 1,
+      imageUrl: '/assets/visuals/lineart-hero.jpg'
+    },
+    {
+      subjectId: 'internal',
+      stem: 'ايا دوز 250 ميليگرم مؤثر است؟',
+      options: ['الف', 'ب', 'ج', 'د'],
+      correctIndex: 1,
+      imageUrl: 'https://example.com/xray.png'
+    }
+  ], { validSubjectIds: VALID_SUBJECTS });
+
+  assert.equal(batch.rows[0].status, 'invalid');
+  assert.ok(batch.rows[0].errors.some((e) => e.includes('imageUrl')));
+  assert.equal(batch.rows[1].status, 'invalid');
+  assert.ok(batch.rows[1].errors.some((e) => e.includes('imageUrl')));
+  assert.equal(batch.rows[2].status, 'invalid');
+  assert.ok(batch.rows[2].errors.some((e) => e.includes('stem')));
+  assert.equal(batch.rows[3].status, 'valid');
+  assert.equal(batch.rows[4].status, 'duplicate');
+});
+
+test('parseJsonQuestionsText reports line/column for invalid JSON and chunkQuestionsForUpload uses UTF-8 byte sizes', () => {
+  const bad = importer.parseJsonQuestionsText('[\n  {"a": 1}\n  {"b": 2}\n]');
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /خط\s+3،\s*ستون\s+3/);
+
+  const chunks = importer.chunkQuestionsForUpload([
+    { text: 'ا'.repeat(100) },
+    { text: '‌'.repeat(100) }
+  ], { maxBytes: 250 });
+  assert.equal(chunks.length, 2);
+});
+
+

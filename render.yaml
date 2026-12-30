@@ -13,6 +13,12 @@ services:
         sync: false
       - key: PG_SSL
         value: "true"
+      - key: PG_SSL_REJECT_UNAUTHORIZED
+        value: "true"
+      - key: PG_POOL_MAX
+        value: "10"
+      - key: TRUST_PROXY
+        value: "1"
       - key: JWT_SECRET
         generateValue: true
       - key: ADMIN_MASTER_CODE
@@ -20,6 +26,8 @@ services:
       - key: ADMIN_PHONES
         sync: false
       - key: ADMIN_DEFAULT_PASSWORD
+        sync: false
+      - key: CORS_ORIGIN
         sync: false
       - key: PAYMENT_MODE
         value: sandbox
@@ -29,7 +37,19 @@ services:
         sync: false
       - key: ZARINPAL_MERCHANT
         sync: false
+      - key: ZARINPAL_SANDBOX
+        value: "false"
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: gemini-2.5-flash
+        value: gemini-4-hydrogen
+      - key: GEMINI_PROXY_URL
+        sync: false
+      - key: GEMINI_PROXY_SECRET
+        sync: false
+      - key: CUSTOM_AI_API_KEY
+        sync: false
+      - key: CUSTOM_AI_BASE_URL
+        sync: false
+      - key: CUSTOM_AI_MODEL
+        sync: false

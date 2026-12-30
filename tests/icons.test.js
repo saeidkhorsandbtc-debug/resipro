@@ -9,7 +9,7 @@ const REQUIRED_UI_ICONS = [
   'ddx', 'fsrs', 'bolt', 'shuffle', 'streak', 'admin', 'search',
   'play', 'crown', 'theme-light', 'theme-paper', 'theme-dark',
   'focus', 'focus-exit', 'download', 'review-wrong', 'review-blank',
-  'review-hard', 'specialties'
+  'review-hard', 'specialties', 'mnemonic'
 ];
 
 const EXPECTED_17_SUBJECTS = [

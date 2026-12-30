@@ -65,7 +65,7 @@
   - ساختار `user_stage_attempts` همین حالا چندمسیره (`residency` و `preintern`) است و درختواره `syllabus_cycle54.json` دارای فیلد `schema_version` و `exam_cycle` است که جایگزینی آن با دوره ۵۵، ۵۶ یا آزمون‌های دیگر (مثل علوم پایه، پره‌انترنی یا حتی آزمون‌های تخصصی/بورد) را از نظر معماری کاملاً ممکن می‌کند.
 - **بخش‌های گره‌خورده به «دوره ۵۴» و «دستیاری» در کد فعلی (نکته کلیدی برای برندینگ):**
   - در اسکیمای دیتابیس ستون‌های `cycle54_new`، `cycle54_update` و `cycle54_tag` نام‌گذاری خاص دوره ۵۴ دارند.
-  - در `syllabus-engine.js` نگاشت `SUBJECT_CODE_TO_DB_ID` بر پایه ۱۹ کد درس پزشکی بالینی فعلی و فایل ثابت `syllabus_cycle54_58ed0ca4.json` قفل شده است.
+  - در `syllabus-engine.js` نگاشت `SUBJECT_CODE_TO_DB_ID` بر پایه ۱۹ کد درس پزشکی بالینی فعلی و فایل ثابت `public/assets/syllabus/syllabus_cycle54.json` قفل شده است.
   - بسیاری از عناوین UI، توضیحات پلن‌ها و کد تخفیف پیش‌فرض (`RESI54`) صراحتاً به «دوره ۵۴» و سال «۱۴۰۶» اشاره دارند.
 
 > **نتیجه مهم برای نام برند و دامنه:** از نظر معماری محصول، اپلیکیشن به‌راحتی می‌تواند هر سال به دوره‌های بعدی (۵۵، ۵۶ و…) و نیز مسیرهای دیگر پزشکی (پره‌انترنی، استاژری، بورد، علوم پایه) توسعه یابد؛ بنابراین **قرار دادن عدد «۵۴» در نام برند اصلی یا دامنه تجاری ریسک عمر یک‌ساله ایجاد می‌کند** و بهتر است عدد دوره صرفاً به‌عنوان برچسب نسخه یا کمپین فصلی در داخل محصول استفاده شود.
@@ -128,13 +128,13 @@
    - `metadata.json`: `"name": "رزیدنت‌پرو ۵۴"`.
    - `render.yaml`: نام سرویس `resipro-medical-pwa`.
    - `README.md`: عنوان و مثال دامنه `https://resipro.onrender.com`.
-   - `.env.example`، `server.js` و `db/schema.js`: کد مستر پیش‌فرض `RESIPRO-ADMIN-54` و کلید dev پیش‌فرض `resipro-v2-dev-secret-key`.
+   - `.env.example`، `server.js` و `db/schema.js`: کدهای ثابت قبلی (`RESIPRO-ADMIN-54` و `resipro-v2-dev-secret-key`) حذف شده‌اند و مقدار آن‌ها فقط از متغیرهای محیطی (`ADMIN_MASTER_CODE` و `JWT_SECRET`) خوانده می‌شود.
 2. **پوسته PWA، مانیفست و رابط کاربری:**
    - `public/manifest.json`: فیلدهای `name` و `short_name` («رزیدنت‌پرو ۵۴»).
    - `public/index.html`: تگ `<title>`، صفحه اسپلش (`splash-title`)، عنوان سایدبار و عنوان هدر بالا.
    - `public/app.js`: مقدار پیش‌فرض `appName`، تیتر ورود/ثبت‌نام، پیام نصب PWA، متن `alt` تصویر هیرو، و نام فایل‌های خروجی دانلودی (`resipro-invalid-questions.json`، `resipro-questions-template.csv`، `resipro-questions-template.json`).
 3. **کلیدهای ذخیره‌سازی سمت کلاینت (تغییر آن‌ها روی نشست/کش کاربران فعلی اثر می‌گذارد):**
-   - **Service Worker (`public/sw.js`):** `CACHE_NAME = 'resipro-v14-cache'`.
+   - **Service Worker (`public/sw.js`):** `CACHE_NAME = 'resipro-v19-cache'`.
    - **IndexedDB (`public/app.js`):** `DB_NAME = 'resipro_offline_v2'`.
    - **localStorage (`public/index.html`، `public/app.js`، `public/features.js`):**
      - `resipro_token`

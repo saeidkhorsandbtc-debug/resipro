@@ -140,7 +140,9 @@
     for (const subj of rawSyllabus.subjects) {
       const subjectCode = String(subj.subject_code || '').trim().toUpperCase();
       if (!subjectCode) continue;
-      const dbSubjectId = SUBJECT_CODE_TO_DB_ID[subjectCode] || subjectCode.toLowerCase();
+      const dbSubjectId = Object.prototype.hasOwnProperty.call(SUBJECT_CODE_TO_DB_ID, subjectCode)
+        ? SUBJECT_CODE_TO_DB_ID[subjectCode]
+        : subjectCode.toLowerCase();
       const subjChapters = [];
       const subjConceptList = [];
 
