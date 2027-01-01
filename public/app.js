@@ -302,7 +302,11 @@ async function api(path, options = {}) {
   const data = await res.json().catch(() => ({}));
   const isAuthCredentialEndpoint = /^\/api\/auth\/(login|register)(?:[?#]|$)/.test(String(path));
   if (res.status === 401 && !isAuthCredentialEndpoint && (sentToken || data.tokenExpired)) {
-    clearSessionState({ clearOffline: true, navigateHomeIfAdmin: true });
+    if (!state._clearingSession) {
+      state._clearingSession = true;
+      Promise.resolve(clearSessionState({ clearOffline: true, navigateHomeIfAdmin: true }))
+        .finally(() => { state._clearingSession = false; });
+    }
   }
   if (!res.ok) {
     const err = new Error(data.error || 'خطا در ارتباط با سرور');
@@ -317,9 +321,9 @@ async function api(path, options = {}) {
 function showToast(message, type = 'info') {
   const box = $('#toastContainer');
   if (!box) return;
-  while (box.children.length >= 1) {
-    box.firstElementChild.remove();
-  }
+  Array.from(box.children).forEach((child) => {
+    if (child.id !== 'swUpdateToast') child.remove();
+  });
   const el = document.createElement('div');
   el.className = `toast ${type}`;
   const icon = type === 'success' ? 'check_circle' : type === 'error' ? 'error' : 'info';
@@ -3084,7 +3088,7 @@ function renderProfile() {
 // ================= احراز هویت (بدون افشای رمز ادمین + ادغام پیشرفت مهمان) =================
 async function syncGuestProgressIfAny() {
   const g = state.guestProgress;
-  const hasAny = Object.keys(g.answers || {}).length > 0 || (g.bookmarks || []).length > 0 || (g.doubtful || []).length > 0 || Object.keys(g.highlights || {}).length > 0;
+  const hasAny = Object.keys(g.answers || {}).length > 0 || (g.bookmarks || []).length > 0 || (g.doubtful || []).length > 0 || Object.keys(g.highlights || {}).length > 0 || Object.keys(g.notes || {}).length > 0 || Object.keys(g.expHighlights || {}).length > 0;
   if (!hasAny) return;
   try {
     const res = await api('/api/progress/merge', { method: 'POST', body: JSON.stringify({ guestProgress: g }) });

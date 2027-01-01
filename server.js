@@ -199,7 +199,11 @@ function sanitizeUser(user) {
 }
 
 function signToken(user) {
-  return jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '30d' });
+  return jwt.sign(
+    { id: user.id, role: user.role, tv: Number(user.token_version || 1) },
+    JWT_SECRET,
+    { expiresIn: '7d' }
+  );
 }
 
 function sanitizeImageUrl(url) {
@@ -365,7 +369,7 @@ async function getUserStats(userId) {
       COUNT(*) FILTER (WHERE p.is_bookmarked = TRUE)::int AS bookmarked_count,
       COUNT(*) FILTER (WHERE p.answered_at IS NOT NULL AND q.difficulty = 'hard')::int AS hard_answered_count,
       COUNT(*) FILTER (WHERE COALESCE(LENGTH(TRIM(p.personal_note)), 0) > 0)::int AS notes_count,
-      COUNT(*) FILTER (WHERE (p.next_review_at IS NOT NULL AND p.next_review_at <= NOW()) OR (p.answered_at IS NOT NULL AND p.fsrs_box <= 1))::int AS due_review_count
+      COUNT(*) FILTER (WHERE p.next_review_at IS NOT NULL AND p.next_review_at <= NOW())::int AS due_review_count
     FROM user_question_progress p
     JOIN questions q ON q.id = p.question_id
     WHERE p.user_id = $1 AND q.status = 'published'
@@ -536,10 +540,10 @@ async function optionalAuth(req, res, next) {
   }
   try {
     const { rows } = await query(
-      'SELECT id, name, phone, role, vip_until, streak, last_active_date, xp, created_at FROM users WHERE id = $1',
+      'SELECT id, name, phone, role, vip_until, streak, last_active_date, xp, token_version, created_at FROM users WHERE id = $1',
       [payload.id]
     );
-    if (rows[0]) {
+    if (rows[0] && Number(rows[0].token_version || 1) === Number(payload.tv || 1)) {
       req.user = rows[0];
     } else {
       req.user = null;
@@ -1260,7 +1264,7 @@ app.post('/api/quiz/generate', quizGenLimiter, optionalAuth, async (req, res) =>
         FROM user_question_progress p
         JOIN questions q ON q.id = p.question_id
         WHERE p.user_id = $1 AND q.status = 'published'
-          AND ((p.next_review_at IS NOT NULL AND p.next_review_at <= NOW()) OR (p.answered_at IS NOT NULL AND p.fsrs_box <= 1))
+          AND p.next_review_at IS NOT NULL AND p.next_review_at <= NOW()
         ORDER BY p.next_review_at ASC NULLS FIRST
         LIMIT $2
       `, [userId, requestedCount]);
@@ -1502,23 +1506,36 @@ app.post('/api/quiz/rate', requireAuth, async (req, res) => {
     if (!['again', 'hard', 'good'].includes(rating)) {
       return res.status(400).json({ error: 'امتیاز مرور نامعتبر است.' });
     }
-    const prevRes = await query(
-      'SELECT * FROM user_question_progress WHERE user_id = $1 AND question_id = $2',
-      [req.user.id, questionId]
-    );
-    const prev = prevRes.rows[0];
-    if (!prev) return res.status(404).json({ error: 'ابتدا به این سوال پاسخ دهید.' });
 
-    const nextFsrs = computeNextFsrs(prev, rating !== 'again', rating);
-    await query(`
-      UPDATE user_question_progress
-      SET fsrs_box = $1, fsrs_lapses = $2, next_review_at = $3, last_reviewed_at = NOW()
-      WHERE user_id = $4 AND question_id = $5
-    `, [nextFsrs.box, nextFsrs.lapses, nextFsrs.nextReviewAt, req.user.id, questionId]);
+    const nextFsrs = await withTransaction(async (client) => {
+      const prevRes = await client.query(
+        'SELECT * FROM user_question_progress WHERE user_id = $1 AND question_id = $2 FOR UPDATE',
+        [req.user.id, questionId]
+      );
+      const prev = prevRes.rows[0];
+      if (!prev) {
+        const err = new Error('ابتدا به این سوال پاسخ دهید.');
+        err.status = 404;
+        throw err;
+      }
+
+      const baseBox = Math.max(0, (prev.fsrs_box || 1) - (prev.is_correct ? 1 : 0));
+      const basePrev = { ...prev, fsrs_box: baseBox, fsrs_reps: Math.max(0, (prev.fsrs_reps || 1) - 1) };
+      const computed = computeNextFsrs(basePrev, rating !== 'again', rating);
+      const safeLapses = (!prev.is_correct && rating === 'again') ? prev.fsrs_lapses : computed.lapses;
+
+      await client.query(`
+        UPDATE user_question_progress
+        SET fsrs_box = $1, fsrs_reps = $2, fsrs_lapses = $3, next_review_at = $4, last_reviewed_at = NOW()
+        WHERE user_id = $5 AND question_id = $6
+      `, [computed.box, prev.fsrs_reps, safeLapses, computed.nextReviewAt, req.user.id, questionId]);
+
+      return { ...computed, reps: prev.fsrs_reps, lapses: safeLapses };
+    });
 
     res.json({ fsrs: nextFsrs, message: 'برنامه مرور هوشمند FSRS تنظیم شد.' });
-  } catch {
-    res.status(500).json({ error: 'خطا در تنظیم مرور هوشمند.' });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'خطا در تنظیم مرور هوشمند.' });
   }
 });
 
@@ -1612,6 +1629,9 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
         );
         const prevMap = new Map(prevRes.rows.map(r => [r.question_id, r]));
 
+        const dailyAgg = new Map();
+        const conceptAgg = new Map();
+
         for (const item of toSave) {
           const prev = prevMap.get(item.qId);
           const nextFsrs = computeNextFsrs(prev, item.isCorrect, item.isCorrect ? 'good' : 'again');
@@ -1636,31 +1656,23 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
               xp_awarded = TRUE
           `, [req.user.id, item.qId, item.sel, item.isCorrect, avgSec, nextFsrs.box, nextFsrs.reps, nextFsrs.lapses, nextFsrs.nextReviewAt]);
 
-          await recordDailyActivity(client.query.bind(client), {
-            userId: req.user.id,
-            subjectId: item.subjectId,
-            tests: 1,
-            correct: item.isCorrect ? 1 : 0,
-            wrong: item.isCorrect ? 0 : 1,
-            blank: 0,
-            studySeconds: Math.min(240, avgSec)
-          });
+          const d = dailyAgg.get(item.subjectId) || { tests: 0, correct: 0, wrong: 0, blank: 0, studySeconds: 0 };
+          d.tests += 1;
+          d.correct += item.isCorrect ? 1 : 0;
+          d.wrong += item.isCorrect ? 0 : 1;
+          d.studySeconds += Math.min(240, avgSec);
+          dailyAgg.set(item.subjectId, d);
 
           for (const cid of item.conceptIds) {
             if (!syllabusIdx.conceptMap.has(cid)) continue;
-            await client.query(`
-              INSERT INTO user_concept_progress (user_id, concept_id, attempts, correct_count, mastery_pct, last_practiced_at)
-              VALUES ($1, $2, 1, $3, $4, NOW())
-              ON CONFLICT (user_id, concept_id) DO UPDATE SET
-                attempts = user_concept_progress.attempts + 1,
-                correct_count = user_concept_progress.correct_count + $3,
-                mastery_pct = LEAST(100, ROUND(((user_concept_progress.correct_count + $3)::numeric / (user_concept_progress.attempts + 1)) * 100)::smallint),
-                last_practiced_at = NOW()
-            `, [req.user.id, cid, item.isCorrect ? 1 : 0, item.isCorrect ? 100 : 0]);
+            const c = conceptAgg.get(cid) || { attempts: 0, correct: 0 };
+            c.attempts += 1;
+            c.correct += item.isCorrect ? 1 : 0;
+            conceptAgg.set(cid, c);
           }
         }
 
-        // ثبت سوالات سفید/نزده در باکس مرور هوشمند
+        // ثبت سوالات سفید/نزده بدون پاک کردن سابقه پاسخگویی قبلی کاربر
         for (const bItem of blankItems) {
           await client.query(`
             INSERT INTO user_question_progress
@@ -1668,22 +1680,41 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
             VALUES ($1, $2, TRUE, NOW(), NOW() + INTERVAL '12 hours')
             ON CONFLICT (user_id, question_id) DO UPDATE SET
               is_blank = TRUE,
-              answered_at = NULL,
-              is_correct = NULL,
-              selected_index = NULL,
               last_reviewed_at = NOW(),
-              next_review_at = COALESCE(user_question_progress.next_review_at, NOW() + INTERVAL '12 hours')
+              next_review_at = LEAST(
+                COALESCE(user_question_progress.next_review_at, NOW() + INTERVAL '12 hours'),
+                NOW() + INTERVAL '12 hours'
+              )
           `, [req.user.id, bItem.qId]);
 
+          const d = dailyAgg.get(bItem.subjectId) || { tests: 0, correct: 0, wrong: 0, blank: 0, studySeconds: 0 };
+          d.blank += 1;
+          d.studySeconds += Math.min(60, avgSec);
+          dailyAgg.set(bItem.subjectId, d);
+        }
+
+        for (const [subjectId, d] of dailyAgg.entries()) {
           await recordDailyActivity(client.query.bind(client), {
             userId: req.user.id,
-            subjectId: bItem.subjectId,
-            tests: 0,
-            correct: 0,
-            wrong: 0,
-            blank: 1,
-            studySeconds: Math.min(60, avgSec)
+            subjectId,
+            tests: d.tests,
+            correct: d.correct,
+            wrong: d.wrong,
+            blank: d.blank,
+            studySeconds: d.studySeconds
           });
+        }
+
+        for (const [cid, c] of conceptAgg.entries()) {
+          await client.query(`
+            INSERT INTO user_concept_progress (user_id, concept_id, attempts, correct_count, mastery_pct, last_practiced_at)
+            VALUES ($1, $2, $3, $4, LEAST(100, ROUND(($4::numeric / $3) * 100)::smallint), NOW())
+            ON CONFLICT (user_id, concept_id) DO UPDATE SET
+              attempts = user_concept_progress.attempts + EXCLUDED.attempts,
+              correct_count = user_concept_progress.correct_count + EXCLUDED.correct_count,
+              mastery_pct = LEAST(100, ROUND(((user_concept_progress.correct_count + EXCLUDED.correct_count)::numeric / (user_concept_progress.attempts + EXCLUDED.attempts)) * 100)::smallint),
+              last_practiced_at = NOW()
+          `, [req.user.id, cid, c.attempts, c.correct]);
         }
 
         if (stageMeta && ['residency', 'preintern'].includes(stageMeta.track) && Number.isInteger(Number(stageMeta.stageNumber))) {
@@ -1794,11 +1825,23 @@ app.post('/api/progress/merge', requireAuth, async (req, res) => {
     const highlights = guest.highlights && typeof guest.highlights === 'object' && !Array.isArray(guest.highlights)
       ? Object.entries(guest.highlights).slice(0, 100)
       : [];
+    const notes = guest.notes && typeof guest.notes === 'object' && !Array.isArray(guest.notes)
+      ? Object.entries(guest.notes).slice(0, 200)
+      : [];
+    const expHighlights = guest.expHighlights && typeof guest.expHighlights === 'object' && !Array.isArray(guest.expHighlights)
+      ? Object.entries(guest.expHighlights).slice(0, 200)
+      : [];
 
     let mergedCount = 0;
 
     await withTransaction(async (client) => {
-      const qIds = Array.from(new Set([...answers.map(([id]) => id), ...bookmarks, ...doubtful]));
+      const qIds = Array.from(new Set([
+        ...answers.map(([id]) => id),
+        ...bookmarks,
+        ...doubtful,
+        ...notes.map(([id]) => id),
+        ...expHighlights.map(([id]) => id)
+      ]));
       if (qIds.length > 0) {
         const validQ = await client.query(
           `SELECT id, correct_index FROM questions WHERE id = ANY($1::text[]) AND status = 'published'`,
@@ -1836,6 +1879,34 @@ app.post('/api/progress/merge', requireAuth, async (req, res) => {
             VALUES ($1,$2,TRUE,NOW() + INTERVAL '12 hours')
             ON CONFLICT (user_id, question_id) DO UPDATE SET is_doubtful = TRUE
           `, [req.user.id, qId]);
+        }
+
+        for (const [qId, noteRaw] of notes) {
+          const note = String(noteRaw || '').trim().slice(0, 2000);
+          if (!validMap.has(qId) || !note) continue;
+          await client.query(`
+            INSERT INTO user_question_progress (user_id, question_id, personal_note)
+            VALUES ($1,$2,$3)
+            ON CONFLICT (user_id, question_id) DO UPDATE SET
+              personal_note = CASE
+                WHEN COALESCE(LENGTH(TRIM(user_question_progress.personal_note)), 0) = 0 THEN EXCLUDED.personal_note
+                ELSE user_question_progress.personal_note
+              END
+          `, [req.user.id, qId, note]);
+        }
+
+        for (const [qId, hlArr] of expHighlights) {
+          const cleanHl = normalizeExplanationHighlights(hlArr);
+          if (!validMap.has(qId) || cleanHl.length === 0) continue;
+          await client.query(`
+            INSERT INTO user_question_progress (user_id, question_id, explanation_highlights)
+            VALUES ($1,$2,$3::jsonb)
+            ON CONFLICT (user_id, question_id) DO UPDATE SET
+              explanation_highlights = CASE
+                WHEN jsonb_array_length(user_question_progress.explanation_highlights) = 0 THEN EXCLUDED.explanation_highlights
+                ELSE user_question_progress.explanation_highlights
+              END
+          `, [req.user.id, qId, JSON.stringify(cleanHl)]);
         }
       }
 
@@ -3038,7 +3109,11 @@ async function validateCouponForUser(exec, rawCode, userId, { lock = false } = {
   }
   if (userId && coupon.per_user_limit !== null && coupon.per_user_limit !== undefined) {
     const usedByUser = await exec(
-      `SELECT COUNT(*)::int AS cnt FROM payments WHERE user_id = $1 AND UPPER(coupon_code) = UPPER($2) AND status = 'paid'`,
+      `SELECT COUNT(*)::int AS cnt
+       FROM payments
+       WHERE user_id = $1
+         AND UPPER(coupon_code) = UPPER($2)
+         AND (status = 'paid' OR (status = 'pending' AND created_at > NOW() - INTERVAL '15 minutes'))`,
       [userId, coupon.code]
     );
     if ((usedByUser.rows[0]?.cnt || 0) >= Number(coupon.per_user_limit)) {
@@ -3145,6 +3220,9 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
     }
 
     const payCfg = getPaymentConfig(process.env);
+    if (payCfg.mode === 'disabled') {
+      return res.status(503).json({ error: 'درگاه پرداخت آنلاین در محیط عملیاتی پیکربندی نشده است (PAYMENT_MODE).' });
+    }
     let baseUrl = null;
     if (payCfg.mode === 'zibal' || payCfg.mode === 'zarinpal') {
       if (payCfg.mode === 'zibal' && !payCfg.zibalMerchant) {
@@ -3248,8 +3326,8 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res) 
 
 app.post('/api/payment/sandbox-complete', paymentLimiter, requireAuth, async (req, res) => {
   const payCfg = getPaymentConfig(process.env);
-  if (payCfg.mode !== 'sandbox') {
-    return res.status(403).json({ error: 'درگاه آزمایشی غیرفعال است.' });
+  if (isProduction || payCfg.mode !== 'sandbox') {
+    return res.status(403).json({ error: 'درگاه آزمایشی در محیط عملیاتی غیرفعال است.' });
   }
   try {
     const { orderId, success = true } = req.body;
@@ -3551,7 +3629,14 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
         };
       }),
       coupons: couponsRes.rows.map(c => ({
-        code: c.code, percent: c.percent, label: c.label, active: c.active
+        code: c.code,
+        percent: c.percent,
+        label: c.label,
+        active: c.active,
+        maxUses: c.max_uses,
+        usedCount: c.used_count,
+        expiresAt: c.expires_at,
+        perUserLimit: c.per_user_limit
       })),
       recentPayments: recentPay.rows.map(p => ({
         id: p.id, userName: p.user_name, userPhone: p.user_phone, planTitle: p.plan_title,
@@ -4346,7 +4431,7 @@ app.patch('/api/admin/users/:id', requireAdmin, async (req, res) => {
           err.status = 400;
           throw err;
         }
-        await client.query('UPDATE users SET role = $1 WHERE id = $2', [req.body.role, targetId]);
+        await client.query('UPDATE users SET role = $1, token_version = token_version + 1 WHERE id = $2', [req.body.role, targetId]);
         roleChangedTo = req.body.role;
       }
 

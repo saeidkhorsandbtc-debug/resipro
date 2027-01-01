@@ -71,8 +71,10 @@ CREATE TABLE IF NOT EXISTS users (
   streak INT NOT NULL DEFAULT 1,
   last_active_date TEXT,
   xp INT NOT NULL DEFAULT 0,
+  token_version INT NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INT NOT NULL DEFAULT 1;
 
 CREATE TABLE IF NOT EXISTS lessons (
   id TEXT PRIMARY KEY,
@@ -268,14 +270,17 @@ ALTER TABLE questions ADD COLUMN IF NOT EXISTS concept_ids JSONB NOT NULL DEFAUL
 ALTER TABLE questions ADD COLUMN IF NOT EXISTS mapping_confidence REAL NOT NULL DEFAULT 0;
 ALTER TABLE questions ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'unmapped';
 CREATE INDEX IF NOT EXISTS idx_questions_review_status ON questions(review_status);
+CREATE INDEX IF NOT EXISTS idx_questions_concept_ids_gin ON questions USING GIN (concept_ids);
 
 ALTER TABLE lessons ADD COLUMN IF NOT EXISTS concept_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE lessons ADD COLUMN IF NOT EXISTS mapping_confidence REAL NOT NULL DEFAULT 0;
 ALTER TABLE lessons ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'unmapped';
+CREATE INDEX IF NOT EXISTS idx_lessons_concept_ids_gin ON lessons USING GIN (concept_ids);
 
 ALTER TABLE study_capsules ADD COLUMN IF NOT EXISTS concept_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE study_capsules ADD COLUMN IF NOT EXISTS mapping_confidence REAL NOT NULL DEFAULT 0;
 ALTER TABLE study_capsules ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'unmapped';
+CREATE INDEX IF NOT EXISTS idx_capsules_concept_ids_gin ON study_capsules USING GIN (concept_ids);
 
 CREATE TABLE IF NOT EXISTS user_concept_progress (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

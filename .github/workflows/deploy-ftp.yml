@@ -57,9 +57,8 @@ jobs:
           username: ${{ secrets.FTP_USERNAME }}
           password: ${{ secrets.FTP_PASSWORD }}
           protocol: ftps
-          # Kept loose for shared cPanel FTP certificate hostname mismatch.
-          # Switch to strict if secrets.FTP_SERVER matches the hosting server's TLS certificate hostname.
-          security: loose
+          # Strict TLS verification enabled — ensure secrets.FTP_SERVER matches the cPanel TLS certificate hostname.
+          security: strict
           local-dir: ./
           server-dir: ./
           exclude: |
@@ -75,12 +74,12 @@ jobs:
             src/**
             tests/**
             **/*.test.js
+            CHANGELOG_PRELAUNCH.md
             name-branding.md
             metadata.json
             render.yaml
             README.md
             bun.lock
-            favicon.ico
             **/*.log
             **/*.tmp
             **/*.swp

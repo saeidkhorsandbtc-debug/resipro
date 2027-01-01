@@ -1,4 +1,11 @@
-const CACHE_NAME = 'resipro-v19-cache';
+const CACHE_NAME = 'resipro-v20-cache';
+
+function fetchWithTimeoutSw(request, timeoutMs = 4000) {
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(request, { cache: 'no-store', signal: controller.signal })
+    .finally(() => clearTimeout(timerId));
+}
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -103,7 +110,7 @@ self.addEventListener('fetch', (event) => {
       /\.(html|js|mjs|css|json)$/i.test(url.pathname))
   ) {
     event.respondWith(
-      fetch(req, { cache: 'no-store' })
+      fetchWithTimeoutSw(req, 4000)
         .then((res) => {
           if (res && res.status === 200) {
             const clone = res.clone();
