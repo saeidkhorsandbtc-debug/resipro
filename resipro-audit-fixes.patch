@@ -1,0 +1,557 @@
+diff --git a/.github/workflows/deploy-ftp.yml b/.github/workflows/deploy-ftp.yml
+index 9386cc7..e049475 100644
+--- a/.github/workflows/deploy-ftp.yml
++++ b/.github/workflows/deploy-ftp.yml
+@@ -57,9 +57,8 @@ jobs:
+           username: ${{ secrets.FTP_USERNAME }}
+           password: ${{ secrets.FTP_PASSWORD }}
+           protocol: ftps
+-          # Kept loose for shared cPanel FTP certificate hostname mismatch.
+-          # Switch to strict if secrets.FTP_SERVER matches the hosting server's TLS certificate hostname.
+-          security: loose
++          # Strict TLS verification enabled — ensure secrets.FTP_SERVER matches the cPanel TLS certificate hostname.
++          security: strict
+           local-dir: ./
+           server-dir: ./
+           exclude: |
+@@ -75,12 +74,12 @@ jobs:
+             src/**
+             tests/**
+             **/*.test.js
++            CHANGELOG_PRELAUNCH.md
+             name-branding.md
+             metadata.json
+             render.yaml
+             README.md
+             bun.lock
+-            favicon.ico
+             **/*.log
+             **/*.tmp
+             **/*.swp
+diff --git a/db/schema.js b/db/schema.js
+index 213beea..8625b8b 100644
+--- a/db/schema.js
++++ b/db/schema.js
+@@ -71,8 +71,10 @@ CREATE TABLE IF NOT EXISTS users (
+   streak INT NOT NULL DEFAULT 1,
+   last_active_date TEXT,
+   xp INT NOT NULL DEFAULT 0,
++  token_version INT NOT NULL DEFAULT 1,
+   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+ );
++ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INT NOT NULL DEFAULT 1;
+ 
+ CREATE TABLE IF NOT EXISTS lessons (
+   id TEXT PRIMARY KEY,
+@@ -268,14 +270,17 @@ ALTER TABLE questions ADD COLUMN IF NOT EXISTS concept_ids JSONB NOT NULL DEFAUL
+ ALTER TABLE questions ADD COLUMN IF NOT EXISTS mapping_confidence REAL NOT NULL DEFAULT 0;
+ ALTER TABLE questions ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'unmapped';
+ CREATE INDEX IF NOT EXISTS idx_questions_review_status ON questions(review_status);
++CREATE INDEX IF NOT EXISTS idx_questions_concept_ids_gin ON questions USING GIN (concept_ids);
+ 
+ ALTER TABLE lessons ADD COLUMN IF NOT EXISTS concept_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+ ALTER TABLE lessons ADD COLUMN IF NOT EXISTS mapping_confidence REAL NOT NULL DEFAULT 0;
+ ALTER TABLE lessons ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'unmapped';
++CREATE INDEX IF NOT EXISTS idx_lessons_concept_ids_gin ON lessons USING GIN (concept_ids);
+ 
+ ALTER TABLE study_capsules ADD COLUMN IF NOT EXISTS concept_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+ ALTER TABLE study_capsules ADD COLUMN IF NOT EXISTS mapping_confidence REAL NOT NULL DEFAULT 0;
+ ALTER TABLE study_capsules ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'unmapped';
++CREATE INDEX IF NOT EXISTS idx_capsules_concept_ids_gin ON study_capsules USING GIN (concept_ids);
+ 
+ CREATE TABLE IF NOT EXISTS user_concept_progress (
+   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+diff --git a/lib/ai-question-engine.js b/lib/ai-question-engine.js
+index 7703e27..434d5a5 100644
+--- a/lib/ai-question-engine.js
++++ b/lib/ai-question-engine.js
+@@ -539,9 +539,21 @@ async function withTimeout(promise, timeoutMs, message) {
+ 
+ function createGeminiClient() {
+   const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+-  const proxyUrl = String(process.env.GEMINI_PROXY_URL || '').trim().replace(/\/+$/, '');
++  const rawProxyUrl = String(process.env.GEMINI_PROXY_URL || '').trim().replace(/\/+$/, '');
+   const proxySecret = String(process.env.GEMINI_PROXY_SECRET || '').trim();
+ 
++  let proxyUrl = '';
++  if (rawProxyUrl) {
++    const checked = validateSafeHttpsUrl(rawProxyUrl);
++    if (!checked.ok) {
++      const err = new Error('نشانی پروکسی هوش مصنوعی (GEMINI_PROXY_URL) باید یک آدرس HTTPS معتبر و غیرمحلی باشد.');
++      err.status = 503;
++      err.retryable = false;
++      throw err;
++    }
++    proxyUrl = checked.url;
++  }
++
+   if (!apiKey && !proxyUrl) {
+     const err = new Error('کلید خودکار GEMINI_API_KEY در تنظیمات سرور (Settings > Secrets) تنظیم نشده است.');
+     err.status = 503;
+@@ -556,7 +568,7 @@ function createGeminiClient() {
+     headers['x-proxy-secret'] = proxySecret;
+   }
+ 
+-  const httpOptions = { headers };
++  const httpOptions = { headers, timeout: 25000 };
+   if (proxyUrl) {
+     httpOptions.baseUrl = proxyUrl;
+   }
+@@ -775,7 +787,7 @@ async function generateTextWithAi({ config, systemInstruction, prompt, responseS
+           contents: prompt,
+           config: reqConfig
+         }),
+-        45000,
++        25000,
+         'Gemini request timeout'
+       );
+       const text = (response.text || '').trim();
+diff --git a/lib/server-runtime.js b/lib/server-runtime.js
+index 6ace10b..0ec0004 100644
+--- a/lib/server-runtime.js
++++ b/lib/server-runtime.js
+@@ -37,8 +37,9 @@ function resolveListenConfig(env = process.env, isPassenger = typeof globalThis.
+   const rawPort = String(env.PORT || '').trim();
+ 
+   if (isPassenger) {
++    // With PhusionPassenger.configure({ autoInstall: false }), Passenger only intercepts 'passenger'
+     return {
+-      target: rawPort || 'passenger',
++      target: 'passenger',
+       host: null,
+       isPassenger: true
+     };
+@@ -135,7 +136,10 @@ function resolveBaseUrl(env = process.env) {
+  * Reads payment gateway configuration strictly from runtime environment variables.
+  */
+ function getPaymentConfig(env = process.env) {
+-  const mode = String(env.PAYMENT_MODE || 'sandbox').trim().toLowerCase();
++  const isProduction = String(env.NODE_ENV || '').trim().toLowerCase() === 'production';
++  const rawMode = String(env.PAYMENT_MODE || '').trim().toLowerCase();
++  const allowedModes = isProduction ? ['zibal', 'zarinpal'] : ['sandbox', 'zibal', 'zarinpal'];
++  const mode = allowedModes.includes(rawMode) ? rawMode : (isProduction ? 'disabled' : 'sandbox');
+   const zibalMerchant = String(env.ZIBAL_MERCHANT || '').trim();
+   const zarinpalMerchant = String(env.ZARINPAL_MERCHANT || '').trim();
+   const zarinpalSandbox = String(env.ZARINPAL_SANDBOX || '').trim().toLowerCase() === 'true';
+@@ -143,7 +147,7 @@ function getPaymentConfig(env = process.env) {
+   const zarinpalStartHost = zarinpalSandbox ? 'https://sandbox.zarinpal.com' : 'https://www.zarinpal.com';
+ 
+   return {
+-    mode: ['sandbox', 'zibal', 'zarinpal'].includes(mode) ? mode : 'sandbox',
++    mode,
+     zibalMerchant,
+     zarinpalMerchant,
+     zarinpalSandbox,
+diff --git a/lib/server-runtime.test.js b/lib/server-runtime.test.js
+index bffee1a..fd2c17c 100644
+--- a/lib/server-runtime.test.js
++++ b/lib/server-runtime.test.js
+@@ -35,7 +35,7 @@ test('resolveListenConfig honors process.env.PORT, defaults to 3000, and support
+   assert.equal(passengerDefault.isPassenger, true);
+ 
+   const passengerWithPort = resolveListenConfig({ PORT: '5001' }, true);
+-  assert.equal(passengerWithPort.target, '5001');
++  assert.equal(passengerWithPort.target, 'passenger');
+   assert.equal(passengerWithPort.host, null);
+   assert.equal(passengerWithPort.isPassenger, true);
+ 
+@@ -140,6 +140,9 @@ test('getPaymentConfig reads gateway keys, ZarinPal sandbox flag, and falls back
+ 
+   assert.equal(getPaymentConfig({ PAYMENT_MODE: 'unknown-gateway' }).mode, 'sandbox');
+   assert.equal(getPaymentConfig({}).mode, 'sandbox');
++  assert.equal(getPaymentConfig({ NODE_ENV: 'production' }).mode, 'disabled');
++  assert.equal(getPaymentConfig({ NODE_ENV: 'production', PAYMENT_MODE: 'sandbox' }).mode, 'disabled');
++  assert.equal(getPaymentConfig({ NODE_ENV: 'production', PAYMENT_MODE: 'zibal' }).mode, 'zibal');
+ });
+ 
+ test('safeSecretEqual performs exact match, rejects empty/non-strings, and handles Unicode/length mismatch', () => {
+diff --git a/public/app.js b/public/app.js
+index a437837..c12eb06 100644
+--- a/public/app.js
++++ b/public/app.js
+@@ -302,7 +302,11 @@ async function api(path, options = {}) {
+   const data = await res.json().catch(() => ({}));
+   const isAuthCredentialEndpoint = /^\/api\/auth\/(login|register)(?:[?#]|$)/.test(String(path));
+   if (res.status === 401 && !isAuthCredentialEndpoint && (sentToken || data.tokenExpired)) {
+-    clearSessionState({ clearOffline: true, navigateHomeIfAdmin: true });
++    if (!state._clearingSession) {
++      state._clearingSession = true;
++      Promise.resolve(clearSessionState({ clearOffline: true, navigateHomeIfAdmin: true }))
++        .finally(() => { state._clearingSession = false; });
++    }
+   }
+   if (!res.ok) {
+     const err = new Error(data.error || 'خطا در ارتباط با سرور');
+@@ -317,9 +321,9 @@ async function api(path, options = {}) {
+ function showToast(message, type = 'info') {
+   const box = $('#toastContainer');
+   if (!box) return;
+-  while (box.children.length >= 1) {
+-    box.firstElementChild.remove();
+-  }
++  Array.from(box.children).forEach((child) => {
++    if (child.id !== 'swUpdateToast') child.remove();
++  });
+   const el = document.createElement('div');
+   el.className = `toast ${type}`;
+   const icon = type === 'success' ? 'check_circle' : type === 'error' ? 'error' : 'info';
+@@ -3084,7 +3088,7 @@ function renderProfile() {
+ // ================= احراز هویت (بدون افشای رمز ادمین + ادغام پیشرفت مهمان) =================
+ async function syncGuestProgressIfAny() {
+   const g = state.guestProgress;
+-  const hasAny = Object.keys(g.answers || {}).length > 0 || (g.bookmarks || []).length > 0 || (g.doubtful || []).length > 0 || Object.keys(g.highlights || {}).length > 0;
++  const hasAny = Object.keys(g.answers || {}).length > 0 || (g.bookmarks || []).length > 0 || (g.doubtful || []).length > 0 || Object.keys(g.highlights || {}).length > 0 || Object.keys(g.notes || {}).length > 0 || Object.keys(g.expHighlights || {}).length > 0;
+   if (!hasAny) return;
+   try {
+     const res = await api('/api/progress/merge', { method: 'POST', body: JSON.stringify({ guestProgress: g }) });
+diff --git a/public/sw.js b/public/sw.js
+index f43ee05..d4459f0 100644
+--- a/public/sw.js
++++ b/public/sw.js
+@@ -1,4 +1,11 @@
+-const CACHE_NAME = 'resipro-v19-cache';
++const CACHE_NAME = 'resipro-v20-cache';
++
++function fetchWithTimeoutSw(request, timeoutMs = 4000) {
++  const controller = new AbortController();
++  const timerId = setTimeout(() => controller.abort(), timeoutMs);
++  return fetch(request, { cache: 'no-store', signal: controller.signal })
++    .finally(() => clearTimeout(timerId));
++}
+ const STATIC_ASSETS = [
+   '/',
+   '/index.html',
+@@ -103,7 +110,7 @@ self.addEventListener('fetch', (event) => {
+       /\.(html|js|mjs|css|json)$/i.test(url.pathname))
+   ) {
+     event.respondWith(
+-      fetch(req, { cache: 'no-store' })
++      fetchWithTimeoutSw(req, 4000)
+         .then((res) => {
+           if (res && res.status === 200) {
+             const clone = res.clone();
+diff --git a/server.js b/server.js
+index 03a46c9..286d6d4 100644
+--- a/server.js
++++ b/server.js
+@@ -199,7 +199,11 @@ function sanitizeUser(user) {
+ }
+ 
+ function signToken(user) {
+-  return jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '30d' });
++  return jwt.sign(
++    { id: user.id, role: user.role, tv: Number(user.token_version || 1) },
++    JWT_SECRET,
++    { expiresIn: '7d' }
++  );
+ }
+ 
+ function sanitizeImageUrl(url) {
+@@ -365,7 +369,7 @@ async function getUserStats(userId) {
+       COUNT(*) FILTER (WHERE p.is_bookmarked = TRUE)::int AS bookmarked_count,
+       COUNT(*) FILTER (WHERE p.answered_at IS NOT NULL AND q.difficulty = 'hard')::int AS hard_answered_count,
+       COUNT(*) FILTER (WHERE COALESCE(LENGTH(TRIM(p.personal_note)), 0) > 0)::int AS notes_count,
+-      COUNT(*) FILTER (WHERE (p.next_review_at IS NOT NULL AND p.next_review_at <= NOW()) OR (p.answered_at IS NOT NULL AND p.fsrs_box <= 1))::int AS due_review_count
++      COUNT(*) FILTER (WHERE p.next_review_at IS NOT NULL AND p.next_review_at <= NOW())::int AS due_review_count
+     FROM user_question_progress p
+     JOIN questions q ON q.id = p.question_id
+     WHERE p.user_id = $1 AND q.status = 'published'
+@@ -536,10 +540,10 @@ async function optionalAuth(req, res, next) {
+   }
+   try {
+     const { rows } = await query(
+-      'SELECT id, name, phone, role, vip_until, streak, last_active_date, xp, created_at FROM users WHERE id = $1',
++      'SELECT id, name, phone, role, vip_until, streak, last_active_date, xp, token_version, created_at FROM users WHERE id = $1',
+       [payload.id]
+     );
+-    if (rows[0]) {
++    if (rows[0] && Number(rows[0].token_version || 1) === Number(payload.tv || 1)) {
+       req.user = rows[0];
+     } else {
+       req.user = null;
+@@ -1260,7 +1264,7 @@ app.post('/api/quiz/generate', quizGenLimiter, optionalAuth, async (req, res) =>
+         FROM user_question_progress p
+         JOIN questions q ON q.id = p.question_id
+         WHERE p.user_id = $1 AND q.status = 'published'
+-          AND ((p.next_review_at IS NOT NULL AND p.next_review_at <= NOW()) OR (p.answered_at IS NOT NULL AND p.fsrs_box <= 1))
++          AND p.next_review_at IS NOT NULL AND p.next_review_at <= NOW()
+         ORDER BY p.next_review_at ASC NULLS FIRST
+         LIMIT $2
+       `, [userId, requestedCount]);
+@@ -1502,23 +1506,36 @@ app.post('/api/quiz/rate', requireAuth, async (req, res) => {
+     if (!['again', 'hard', 'good'].includes(rating)) {
+       return res.status(400).json({ error: 'امتیاز مرور نامعتبر است.' });
+     }
+-    const prevRes = await query(
+-      'SELECT * FROM user_question_progress WHERE user_id = $1 AND question_id = $2',
+-      [req.user.id, questionId]
+-    );
+-    const prev = prevRes.rows[0];
+-    if (!prev) return res.status(404).json({ error: 'ابتدا به این سوال پاسخ دهید.' });
+ 
+-    const nextFsrs = computeNextFsrs(prev, rating !== 'again', rating);
+-    await query(`
+-      UPDATE user_question_progress
+-      SET fsrs_box = $1, fsrs_lapses = $2, next_review_at = $3, last_reviewed_at = NOW()
+-      WHERE user_id = $4 AND question_id = $5
+-    `, [nextFsrs.box, nextFsrs.lapses, nextFsrs.nextReviewAt, req.user.id, questionId]);
++    const nextFsrs = await withTransaction(async (client) => {
++      const prevRes = await client.query(
++        'SELECT * FROM user_question_progress WHERE user_id = $1 AND question_id = $2 FOR UPDATE',
++        [req.user.id, questionId]
++      );
++      const prev = prevRes.rows[0];
++      if (!prev) {
++        const err = new Error('ابتدا به این سوال پاسخ دهید.');
++        err.status = 404;
++        throw err;
++      }
++
++      const baseBox = Math.max(0, (prev.fsrs_box || 1) - (prev.is_correct ? 1 : 0));
++      const basePrev = { ...prev, fsrs_box: baseBox, fsrs_reps: Math.max(0, (prev.fsrs_reps || 1) - 1) };
++      const computed = computeNextFsrs(basePrev, rating !== 'again', rating);
++      const safeLapses = (!prev.is_correct && rating === 'again') ? prev.fsrs_lapses : computed.lapses;
++
++      await client.query(`
++        UPDATE user_question_progress
++        SET fsrs_box = $1, fsrs_reps = $2, fsrs_lapses = $3, next_review_at = $4, last_reviewed_at = NOW()
++        WHERE user_id = $5 AND question_id = $6
++      `, [computed.box, prev.fsrs_reps, safeLapses, computed.nextReviewAt, req.user.id, questionId]);
++
++      return { ...computed, reps: prev.fsrs_reps, lapses: safeLapses };
++    });
+ 
+     res.json({ fsrs: nextFsrs, message: 'برنامه مرور هوشمند FSRS تنظیم شد.' });
+-  } catch {
+-    res.status(500).json({ error: 'خطا در تنظیم مرور هوشمند.' });
++  } catch (err) {
++    res.status(err.status || 500).json({ error: err.status ? err.message : 'خطا در تنظیم مرور هوشمند.' });
+   }
+ });
+ 
+@@ -1612,6 +1629,9 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
+         );
+         const prevMap = new Map(prevRes.rows.map(r => [r.question_id, r]));
+ 
++        const dailyAgg = new Map();
++        const conceptAgg = new Map();
++
+         for (const item of toSave) {
+           const prev = prevMap.get(item.qId);
+           const nextFsrs = computeNextFsrs(prev, item.isCorrect, item.isCorrect ? 'good' : 'again');
+@@ -1636,31 +1656,23 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
+               xp_awarded = TRUE
+           `, [req.user.id, item.qId, item.sel, item.isCorrect, avgSec, nextFsrs.box, nextFsrs.reps, nextFsrs.lapses, nextFsrs.nextReviewAt]);
+ 
+-          await recordDailyActivity(client.query.bind(client), {
+-            userId: req.user.id,
+-            subjectId: item.subjectId,
+-            tests: 1,
+-            correct: item.isCorrect ? 1 : 0,
+-            wrong: item.isCorrect ? 0 : 1,
+-            blank: 0,
+-            studySeconds: Math.min(240, avgSec)
+-          });
++          const d = dailyAgg.get(item.subjectId) || { tests: 0, correct: 0, wrong: 0, blank: 0, studySeconds: 0 };
++          d.tests += 1;
++          d.correct += item.isCorrect ? 1 : 0;
++          d.wrong += item.isCorrect ? 0 : 1;
++          d.studySeconds += Math.min(240, avgSec);
++          dailyAgg.set(item.subjectId, d);
+ 
+           for (const cid of item.conceptIds) {
+             if (!syllabusIdx.conceptMap.has(cid)) continue;
+-            await client.query(`
+-              INSERT INTO user_concept_progress (user_id, concept_id, attempts, correct_count, mastery_pct, last_practiced_at)
+-              VALUES ($1, $2, 1, $3, $4, NOW())
+-              ON CONFLICT (user_id, concept_id) DO UPDATE SET
+-                attempts = user_concept_progress.attempts + 1,
+-                correct_count = user_concept_progress.correct_count + $3,
+-                mastery_pct = LEAST(100, ROUND(((user_concept_progress.correct_count + $3)::numeric / (user_concept_progress.attempts + 1)) * 100)::smallint),
+-                last_practiced_at = NOW()
+-            `, [req.user.id, cid, item.isCorrect ? 1 : 0, item.isCorrect ? 100 : 0]);
++            const c = conceptAgg.get(cid) || { attempts: 0, correct: 0 };
++            c.attempts += 1;
++            c.correct += item.isCorrect ? 1 : 0;
++            conceptAgg.set(cid, c);
+           }
+         }
+ 
+-        // ثبت سوالات سفید/نزده در باکس مرور هوشمند
++        // ثبت سوالات سفید/نزده بدون پاک کردن سابقه پاسخگویی قبلی کاربر
+         for (const bItem of blankItems) {
+           await client.query(`
+             INSERT INTO user_question_progress
+@@ -1668,24 +1680,43 @@ app.post('/api/quiz/submit-exam', optionalAuth, async (req, res) => {
+             VALUES ($1, $2, TRUE, NOW(), NOW() + INTERVAL '12 hours')
+             ON CONFLICT (user_id, question_id) DO UPDATE SET
+               is_blank = TRUE,
+-              answered_at = NULL,
+-              is_correct = NULL,
+-              selected_index = NULL,
+               last_reviewed_at = NOW(),
+-              next_review_at = COALESCE(user_question_progress.next_review_at, NOW() + INTERVAL '12 hours')
++              next_review_at = LEAST(
++                COALESCE(user_question_progress.next_review_at, NOW() + INTERVAL '12 hours'),
++                NOW() + INTERVAL '12 hours'
++              )
+           `, [req.user.id, bItem.qId]);
+ 
++          const d = dailyAgg.get(bItem.subjectId) || { tests: 0, correct: 0, wrong: 0, blank: 0, studySeconds: 0 };
++          d.blank += 1;
++          d.studySeconds += Math.min(60, avgSec);
++          dailyAgg.set(bItem.subjectId, d);
++        }
++
++        for (const [subjectId, d] of dailyAgg.entries()) {
+           await recordDailyActivity(client.query.bind(client), {
+             userId: req.user.id,
+-            subjectId: bItem.subjectId,
+-            tests: 0,
+-            correct: 0,
+-            wrong: 0,
+-            blank: 1,
+-            studySeconds: Math.min(60, avgSec)
++            subjectId,
++            tests: d.tests,
++            correct: d.correct,
++            wrong: d.wrong,
++            blank: d.blank,
++            studySeconds: d.studySeconds
+           });
+         }
+ 
++        for (const [cid, c] of conceptAgg.entries()) {
++          await client.query(`
++            INSERT INTO user_concept_progress (user_id, concept_id, attempts, correct_count, mastery_pct, last_practiced_at)
++            VALUES ($1, $2, $3, $4, LEAST(100, ROUND(($4::numeric / $3) * 100)::smallint), NOW())
++            ON CONFLICT (user_id, concept_id) DO UPDATE SET
++              attempts = user_concept_progress.attempts + EXCLUDED.attempts,
++              correct_count = user_concept_progress.correct_count + EXCLUDED.correct_count,
++              mastery_pct = LEAST(100, ROUND(((user_concept_progress.correct_count + EXCLUDED.correct_count)::numeric / (user_concept_progress.attempts + EXCLUDED.attempts)) * 100)::smallint),
++              last_practiced_at = NOW()
++          `, [req.user.id, cid, c.attempts, c.correct]);
++        }
++
+         if (stageMeta && ['residency', 'preintern'].includes(stageMeta.track) && Number.isInteger(Number(stageMeta.stageNumber))) {
+           const attId = 'st-' + crypto.randomBytes(5).toString('hex');
+           await client.query(`
+@@ -1794,11 +1825,23 @@ app.post('/api/progress/merge', requireAuth, async (req, res) => {
+     const highlights = guest.highlights && typeof guest.highlights === 'object' && !Array.isArray(guest.highlights)
+       ? Object.entries(guest.highlights).slice(0, 100)
+       : [];
++    const notes = guest.notes && typeof guest.notes === 'object' && !Array.isArray(guest.notes)
++      ? Object.entries(guest.notes).slice(0, 200)
++      : [];
++    const expHighlights = guest.expHighlights && typeof guest.expHighlights === 'object' && !Array.isArray(guest.expHighlights)
++      ? Object.entries(guest.expHighlights).slice(0, 200)
++      : [];
+ 
+     let mergedCount = 0;
+ 
+     await withTransaction(async (client) => {
+-      const qIds = Array.from(new Set([...answers.map(([id]) => id), ...bookmarks, ...doubtful]));
++      const qIds = Array.from(new Set([
++        ...answers.map(([id]) => id),
++        ...bookmarks,
++        ...doubtful,
++        ...notes.map(([id]) => id),
++        ...expHighlights.map(([id]) => id)
++      ]));
+       if (qIds.length > 0) {
+         const validQ = await client.query(
+           `SELECT id, correct_index FROM questions WHERE id = ANY($1::text[]) AND status = 'published'`,
+@@ -1837,6 +1880,34 @@ app.post('/api/progress/merge', requireAuth, async (req, res) => {
+             ON CONFLICT (user_id, question_id) DO UPDATE SET is_doubtful = TRUE
+           `, [req.user.id, qId]);
+         }
++
++        for (const [qId, noteRaw] of notes) {
++          const note = String(noteRaw || '').trim().slice(0, 2000);
++          if (!validMap.has(qId) || !note) continue;
++          await client.query(`
++            INSERT INTO user_question_progress (user_id, question_id, personal_note)
++            VALUES ($1,$2,$3)
++            ON CONFLICT (user_id, question_id) DO UPDATE SET
++              personal_note = CASE
++                WHEN COALESCE(LENGTH(TRIM(user_question_progress.personal_note)), 0) = 0 THEN EXCLUDED.personal_note
++                ELSE user_question_progress.personal_note
++              END
++          `, [req.user.id, qId, note]);
++        }
++
++        for (const [qId, hlArr] of expHighlights) {
++          const cleanHl = normalizeExplanationHighlights(hlArr);
++          if (!validMap.has(qId) || cleanHl.length === 0) continue;
++          await client.query(`
++            INSERT INTO user_question_progress (user_id, question_id, explanation_highlights)
++            VALUES ($1,$2,$3::jsonb)
++            ON CONFLICT (user_id, question_id) DO UPDATE SET
++              explanation_highlights = CASE
++                WHEN jsonb_array_length(user_question_progress.explanation_highlights) = 0 THEN EXCLUDED.explanation_highlights
++                ELSE user_question_progress.explanation_highlights
++              END
++          `, [req.user.id, qId, JSON.stringify(cleanHl)]);
++        }
+       }
+ 
+       for (const [lessonId, arr] of highlights) {
+@@ -3038,7 +3109,11 @@ async function validateCouponForUser(exec, rawCode, userId, { lock = false } = {
+   }
+   if (userId && coupon.per_user_limit !== null && coupon.per_user_limit !== undefined) {
+     const usedByUser = await exec(
+-      `SELECT COUNT(*)::int AS cnt FROM payments WHERE user_id = $1 AND UPPER(coupon_code) = UPPER($2) AND status = 'paid'`,
++      `SELECT COUNT(*)::int AS cnt
++       FROM payments
++       WHERE user_id = $1
++         AND UPPER(coupon_code) = UPPER($2)
++         AND (status = 'paid' OR (status = 'pending' AND created_at > NOW() - INTERVAL '15 minutes'))`,
+       [userId, coupon.code]
+     );
+     if ((usedByUser.rows[0]?.cnt || 0) >= Number(coupon.per_user_limit)) {
+@@ -3145,6 +3220,9 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res)
+     }
+ 
+     const payCfg = getPaymentConfig(process.env);
++    if (payCfg.mode === 'disabled') {
++      return res.status(503).json({ error: 'درگاه پرداخت آنلاین در محیط عملیاتی پیکربندی نشده است (PAYMENT_MODE).' });
++    }
+     let baseUrl = null;
+     if (payCfg.mode === 'zibal' || payCfg.mode === 'zarinpal') {
+       if (payCfg.mode === 'zibal' && !payCfg.zibalMerchant) {
+@@ -3248,8 +3326,8 @@ app.post('/api/payment/initiate', paymentLimiter, requireAuth, async (req, res)
+ 
+ app.post('/api/payment/sandbox-complete', paymentLimiter, requireAuth, async (req, res) => {
+   const payCfg = getPaymentConfig(process.env);
+-  if (payCfg.mode !== 'sandbox') {
+-    return res.status(403).json({ error: 'درگاه آزمایشی غیرفعال است.' });
++  if (isProduction || payCfg.mode !== 'sandbox') {
++    return res.status(403).json({ error: 'درگاه آزمایشی در محیط عملیاتی غیرفعال است.' });
+   }
+   try {
+     const { orderId, success = true } = req.body;
+@@ -3551,7 +3629,14 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
+         };
+       }),
+       coupons: couponsRes.rows.map(c => ({
+-        code: c.code, percent: c.percent, label: c.label, active: c.active
++        code: c.code,
++        percent: c.percent,
++        label: c.label,
++        active: c.active,
++        maxUses: c.max_uses,
++        usedCount: c.used_count,
++        expiresAt: c.expires_at,
++        perUserLimit: c.per_user_limit
+       })),
+       recentPayments: recentPay.rows.map(p => ({
+         id: p.id, userName: p.user_name, userPhone: p.user_phone, planTitle: p.plan_title,
+@@ -4346,7 +4431,7 @@ app.patch('/api/admin/users/:id', requireAdmin, async (req, res) => {
+           err.status = 400;
+           throw err;
+         }
+-        await client.query('UPDATE users SET role = $1 WHERE id = $2', [req.body.role, targetId]);
++        await client.query('UPDATE users SET role = $1, token_version = token_version + 1 WHERE id = $2', [req.body.role, targetId]);
+         roleChangedTo = req.body.role;
+       }
+ 
